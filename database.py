@@ -2491,7 +2491,7 @@ def ringkasan_periode(tanggal_dari: date, tanggal_sampai: date) -> dict[str, Any
 
 
 def prioritas_keberangkatan(hari: int = 7, limit: int = 5) -> list[dict[str, Any]]:
-    """Daftar jadwal dekat dengan kursi kosong terbanyak untuk tindak lanjut."""
+    """Daftar seluruh jadwal aktif dekat, termasuk yang belum memiliki pesanan."""
     hari_ini = date.today().isoformat()
     tanggal_akhir = (date.today() + timedelta(days=hari)).isoformat()
     with koneksi() as conn:
@@ -2502,20 +2502,31 @@ def prioritas_keberangkatan(hari: int = 7, limit: int = 5) -> list[dict[str, Any
         )
         rows = conn.execute(
             """
-            SELECT p.id_rute, p.tanggal_keberangkatan, p.jam_keberangkatan,
+            WITH RECURSIVE tanggal(tanggal_keberangkatan) AS (
+                SELECT ?
+                UNION ALL
+                SELECT date(tanggal_keberangkatan, '+1 day')
+                FROM tanggal
+                WHERE tanggal_keberangkatan < ?
+            )
+            SELECT r.id_rute, tanggal.tanggal_keberangkatan,
+                   j.jam_keberangkatan,
                    r.kode_rute, r.kota_asal, r.kota_tujuan,
                    j.kode_jadwal,
-                   SUM(p.jumlah_pesan_tiket) AS tiket_terjual,
-                   COUNT(*) AS jumlah_transaksi
-            FROM pemesanan p
-            JOIN rute r ON r.id_rute = p.id_rute
-            LEFT JOIN jadwal j ON j.id_rute = p.id_rute
-                               AND j.jam_keberangkatan = p.jam_keberangkatan
-            WHERE p.status_pemesanan = 'aktif'
-              AND p.tanggal_keberangkatan BETWEEN ? AND ?
-            GROUP BY p.id_rute, p.tanggal_keberangkatan, p.jam_keberangkatan
-            ORDER BY tiket_terjual ASC, p.tanggal_keberangkatan ASC,
-                     p.jam_keberangkatan ASC
+                   COALESCE(SUM(p.jumlah_pesan_tiket), 0) AS tiket_terjual,
+                   COUNT(DISTINCT p.id_pemesanan) AS jumlah_transaksi
+            FROM rute r
+            JOIN jadwal j ON j.id_rute = r.id_rute AND j.aktif = 1
+            CROSS JOIN tanggal
+            LEFT JOIN pemesanan p
+                   ON p.id_rute = r.id_rute
+                  AND p.tanggal_keberangkatan = tanggal.tanggal_keberangkatan
+                  AND p.jam_keberangkatan = j.jam_keberangkatan
+                  AND p.status_pemesanan = 'aktif'
+            WHERE r.aktif = 1
+            GROUP BY r.id_rute, tanggal.tanggal_keberangkatan, j.id_jadwal
+            ORDER BY tiket_terjual ASC, tanggal.tanggal_keberangkatan ASC,
+                     j.jam_keberangkatan ASC, r.kode_rute ASC
             LIMIT ?
             """,
             (hari_ini, tanggal_akhir, limit),

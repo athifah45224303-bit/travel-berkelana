@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from calendar import monthrange
 from datetime import date, timedelta
+from typing import Any
 
 import pandas as pd
 import streamlit as st
@@ -14,11 +15,254 @@ import database as db
 from utils import rupiah, tanggal_indo
 
 
+def _perubahan(nilai_sekarang: int, nilai_lama: int) -> str:
+    if nilai_lama == 0:
+        return "Pembanding periode sebelumnya nol"
+    persentase = ((nilai_sekarang - nilai_lama) / nilai_lama) * 100
+    tanda = "+" if persentase >= 0 else ""
+    return f"{tanda}{persentase:.1f}% dibanding periode sebelumnya"
+
+
+def _keterangan_perbandingan(
+    metrik: dict[str, Any], tanggal_dari: date, tanggal_sampai: date
+) -> str:
+    if metrik["pembanding"] == 0:
+        perubahan = "Pembanding nol; persentase tidak dihitung"
+    else:
+        perubahan = _perubahan(metrik["nilai"], metrik["pembanding"])
+
+    nilai_lama = (
+        rupiah(metrik["pembanding"])
+        if metrik["satuan"] == "Rp"
+        else f"{metrik['pembanding']} {metrik['satuan']}"
+    )
+    rentang = (
+        f"{tanggal_dari.strftime('%d/%m/%Y')}–"
+        f"{tanggal_sampai.strftime('%d/%m/%Y')}"
+    )
+    return f"{perubahan} · Sebelumnya: {nilai_lama} ({rentang})"
+
+
+def _metrik_periode(
+    periode: dict[str, Any], pembanding: dict[str, Any]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "label": "Transaksi aktif",
+            "nilai": periode["jumlah_transaksi"],
+            "pembanding": pembanding["jumlah_transaksi"],
+            "satuan": "transaksi",
+            "sumber": "pemesanan aktif berdasarkan tanggal dibuat",
+        },
+        {
+            "label": "Tiket terjual",
+            "nilai": periode["jumlah_tiket"],
+            "pembanding": pembanding["jumlah_tiket"],
+            "satuan": "tiket",
+            "sumber": "jumlah_pesan_tiket pada pemesanan aktif",
+        },
+        {
+            "label": "Pendapatan aktif",
+            "nilai": periode["pendapatan"],
+            "pembanding": pembanding["pendapatan"],
+            "satuan": "Rp",
+            "sumber": "total_harga pada pemesanan aktif",
+        },
+    ]
+
+
+def _metrik_kondisi(ringkasan: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "label": "Pelanggan terdaftar",
+            "nilai": ringkasan["total_pelanggan"],
+            "satuan": "pelanggan",
+            "sumber": "COUNT pelanggan",
+        },
+        {
+            "label": "Rute aktif",
+            "nilai": ringkasan["rute_aktif"],
+            "satuan": "rute",
+            "sumber": "COUNT rute aktif",
+        },
+        {
+            "label": "Pemesanan aktif",
+            "nilai": ringkasan["total_pemesanan"],
+            "satuan": "transaksi",
+            "sumber": "COUNT pemesanan berstatus aktif",
+        },
+        {
+            "label": "Tiket terjual",
+            "nilai": ringkasan["total_tiket"],
+            "satuan": "tiket",
+            "sumber": "SUM jumlah_pesan_tiket pada pemesanan aktif",
+        },
+        {
+            "label": "Pendapatan aktif",
+            "nilai": ringkasan["total_pendapatan"],
+            "satuan": "Rp",
+            "sumber": "SUM total_harga pada pemesanan aktif",
+        },
+        {
+            "label": "Rata-rata transaksi",
+            "nilai": ringkasan["rata_rata_transaksi"],
+            "satuan": "Rp/transaksi",
+            "sumber": "Pendapatan aktif dibagi pemesanan aktif",
+        },
+    ]
+
+
+def _aksi_prioritas(item: dict[str, Any]) -> str:
+    return "Promosikan jadwal" if item["kursi_kosong"] else "Pantau keberangkatan"
+
+
+def _baris_csv_dashboard(
+    tanggal_dari: date,
+    tanggal_sampai: date,
+    pembanding_dari: date,
+    pembanding_sampai: date,
+    metrik_periode: list[dict[str, Any]],
+    metrik_kondisi: list[dict[str, Any]],
+    rute: list[dict[str, Any]],
+    prioritas: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    baris: list[dict[str, Any]] = []
+
+    def tambah(
+        jenis: str,
+        metrik: str,
+        nilai: Any,
+        satuan: str = "",
+        rentang: str = "",
+        sumber: str = "",
+    ) -> None:
+        baris.append(
+            {
+                "Jenis": jenis,
+                "Metrik": metrik,
+                "Nilai": nilai,
+                "Satuan": satuan,
+                "Rentang tanggal": rentang,
+                "Sumber": sumber,
+            }
+        )
+
+    rentang_periode = f"{tanggal_dari.isoformat()} s.d. {tanggal_sampai.isoformat()}"
+    rentang_pembanding = (
+        f"{pembanding_dari.isoformat()} s.d. {pembanding_sampai.isoformat()}"
+    )
+    tambah("Periode", "Tanggal awal", tanggal_dari.isoformat())
+    tambah("Periode", "Tanggal akhir", tanggal_sampai.isoformat())
+    tambah("Pembanding", "Tanggal awal", pembanding_dari.isoformat())
+    tambah("Pembanding", "Tanggal akhir", pembanding_sampai.isoformat())
+
+    for metrik in metrik_periode:
+        tambah(
+            "Periode",
+            metrik["label"],
+            metrik["nilai"],
+            metrik["satuan"],
+            rentang_periode,
+            metrik["sumber"],
+        )
+        tambah(
+            "Pembanding",
+            metrik["label"],
+            metrik["pembanding"],
+            metrik["satuan"],
+            rentang_pembanding,
+            metrik["sumber"],
+        )
+        tambah(
+            "Perubahan",
+            metrik["label"],
+            _perubahan(metrik["nilai"], metrik["pembanding"]),
+            "%",
+            rentang_periode,
+            "Perbandingan rekap periode dan pembanding",
+        )
+
+    for metrik in metrik_kondisi:
+        tambah(
+            "Kondisi saat ini",
+            metrik["label"],
+            metrik["nilai"],
+            metrik["satuan"],
+            sumber=metrik["sumber"],
+        )
+
+    for item in rute:
+        for label, kolom, satuan in (
+            ("Transaksi aktif", "jumlah_transaksi", "transaksi"),
+            ("Tiket terjual", "jumlah_tiket", "tiket"),
+            ("Pendapatan aktif", "pendapatan", "Rp"),
+        ):
+            tambah(
+                "Rute periode",
+                f"{item['rute']} — {label}",
+                item[kolom],
+                satuan,
+                rentang_periode,
+                "Rekap transaksi aktif per rute",
+            )
+
+    for item in prioritas:
+        label_jadwal = (
+            f"{item['kode_jadwal'] or item['kode_rute']} "
+            f"{item['tanggal_keberangkatan']} {item['jam_keberangkatan']}"
+        )
+        aksi = _aksi_prioritas(item)
+        tambah(
+            "Prioritas saat ini",
+            f"{label_jadwal} — Tiket terjual",
+            item["tiket_terjual"],
+            "tiket",
+            sumber="Pemesanan aktif pada keberangkatan 7 hari ke depan",
+        )
+        tambah(
+            "Prioritas saat ini",
+            f"{label_jadwal} — Kursi kosong",
+            item["kursi_kosong"],
+            "kursi",
+            sumber="Kapasitas kursi aktif dikurangi tiket terjual aktif",
+        )
+        tambah(
+            "Prioritas saat ini",
+            f"{label_jadwal} — Tindak lanjut",
+            aksi,
+            sumber="Aturan prioritas jadwal",
+        )
+    return baris
+
+
 def _render_dashboard_owner() -> None:
     ui.page_header(
         "Dashboard Owner",
         "Ringkasan agregat kinerja Berkelana Travel tanpa detail pelanggan atau transaksi.",
     )
+    with st.expander(
+        "Panduan keputusan bisnis: Siapa, Apa, Kapan, Lalu apa",
+        expanded=True,
+    ):
+        st.markdown(
+            """
+            - **Siapa:** Owner membaca ringkasan agregat dan memutuskan jadwal/rute yang perlu dipromosikan.
+            - **Apa dan sumbernya:**
+              - Transaksi periode = `COUNT(pemesanan)` berstatus aktif berdasarkan tanggal `dibuat_pada`.
+              - Tiket periode = `SUM(jumlah_pesan_tiket)` dari pemesanan aktif pada periode.
+              - Pendapatan periode = `SUM(total_harga)` dari pemesanan aktif pada periode.
+              - Kondisi saat ini = jumlah pelanggan, rute aktif, transaksi/tiket/pendapatan aktif; rata-rata
+                transaksi = pendapatan aktif dibagi jumlah pemesanan aktif (dibulatkan ke bawah).
+              - Sumber KPI periode/kondisi adalah tabel `pemesanan`, `pelanggan`, dan `rute`. Pembatalan tidak
+                dihitung sebagai nilai aktif. Kursi kosong = kapasitas kursi aktif dikurangi tiket aktif.
+            - **Kapan:** Bulan berjalan dibandingkan dengan bulan sebelumnya hingga tanggal yang sama; bulan
+              penuh dibandingkan dengan bulan penuh sebelumnya; rentang khusus dibandingkan dengan rentang
+              sebelumnya yang sama panjang. Filter periode tidak mengubah KPI kondisi saat ini.
+            - **Lalu apa:** Daftar prioritas mengurutkan jadwal aktif 7 hari ke depan menurut kursi kosong
+              terbanyak. Promosikan jadwal dengan penjualan rendah, lalu pantau tiket periode berikutnya.
+              Periode kosong bernilai nol; pembanding nol diberi keterangan tanpa persentase.
+            """
+        )
 
     hari_ini = date.today()
     jenis_periode = st.selectbox(
@@ -71,85 +315,58 @@ def _render_dashboard_owner() -> None:
     periode = db.ringkasan_periode(tanggal_dari, tanggal_sampai)
     pembanding = db.ringkasan_periode(pembanding_dari, pembanding_sampai)
 
-    def perubahan(nilai_sekarang: int, nilai_lama: int) -> str:
-        if nilai_lama == 0:
-            return "Pembanding periode sebelumnya nol"
-        persentase = ((nilai_sekarang - nilai_lama) / nilai_lama) * 100
-        tanda = "+" if persentase >= 0 else ""
-        return f"{tanda}{persentase:.1f}% dibanding periode sebelumnya"
-
     ui.judul_bagian(
         "KPI periode",
         f"{tanggal_indo(tanggal_dari.isoformat())} s.d. "
-        f"{tanggal_indo(tanggal_sampai.isoformat())} · "
-        f"{jumlah_hari} hari",
+        f"{tanggal_indo(tanggal_sampai.isoformat())} · {jumlah_hari} hari "
+        "berdasarkan tanggal transaksi dibuat",
     )
+    metrik_periode = _metrik_periode(periode, pembanding)
     kolom_periode = st.columns(3)
-    with kolom_periode[0]:
-        ui.metrik(
-            "Transaksi aktif",
-            f"{periode['jumlah_transaksi']}",
-            perubahan(periode["jumlah_transaksi"], pembanding["jumlah_transaksi"]),
+    for kolom, metrik in zip(kolom_periode, metrik_periode):
+        nilai = (
+            rupiah(metrik["nilai"])
+            if metrik["satuan"] == "Rp"
+            else str(metrik["nilai"])
         )
-    with kolom_periode[1]:
-        ui.metrik(
-            "Tiket terjual",
-            f"{periode['jumlah_tiket']}",
-            perubahan(periode["jumlah_tiket"], pembanding["jumlah_tiket"]),
-        )
-    with kolom_periode[2]:
-        ui.metrik(
-            "Pendapatan",
-            rupiah(periode["pendapatan"]),
-            perubahan(periode["pendapatan"], pembanding["pendapatan"]),
-            aksen=True,
-        )
+        with kolom:
+            ui.metrik(
+                metrik["label"],
+                nilai,
+                _keterangan_perbandingan(
+                    metrik, pembanding_dari, pembanding_sampai
+                ),
+                aksen=metrik["satuan"] == "Rp",
+            )
 
     ringkasan = db.ringkasan_dashboard()
-    metrik = [
-        ("Pelanggan terdaftar", ringkasan["total_pelanggan"]),
-        ("Rute aktif", ringkasan["rute_aktif"]),
-        ("Pemesanan aktif", ringkasan["total_pemesanan"]),
-        ("Tiket terjual", ringkasan["total_tiket"]),
-        ("Pendapatan aktif", rupiah(ringkasan["total_pendapatan"])),
-        ("Rata-rata transaksi", rupiah(ringkasan["rata_rata_transaksi"])),
-    ]
+    metrik_kondisi = _metrik_kondisi(ringkasan)
     ui.judul_bagian("Kondisi saat ini", "KPI tidak berubah ketika periode dashboard diubah")
     kolom = st.columns(3)
-    for index, (label, nilai) in enumerate(metrik):
-        with kolom[index % 3]:
-            ui.metrik(label, str(nilai), "Ringkasan transaksi aktif")
-
-    data_csv = [
-        {"Jenis": "Kondisi saat ini", "Metrik": label, "Nilai": nilai}
-        for label, nilai in metrik
-    ]
-    data_csv.extend(
-        [
-            {"Jenis": "Periode", "Metrik": "Tanggal awal", "Nilai": tanggal_dari.isoformat()},
-            {"Jenis": "Periode", "Metrik": "Tanggal akhir", "Nilai": tanggal_sampai.isoformat()},
-            {"Jenis": "Pembanding", "Metrik": "Tanggal awal", "Nilai": pembanding_dari.isoformat()},
-            {"Jenis": "Pembanding", "Metrik": "Tanggal akhir", "Nilai": pembanding_sampai.isoformat()},
-            {"Jenis": "Periode", "Metrik": "Transaksi aktif", "Nilai": periode["jumlah_transaksi"]},
-            {"Jenis": "Periode", "Metrik": "Tiket terjual", "Nilai": periode["jumlah_tiket"]},
-            {"Jenis": "Periode", "Metrik": "Pendapatan aktif", "Nilai": periode["pendapatan"]},
-            {"Jenis": "Pembanding", "Metrik": "Transaksi aktif", "Nilai": pembanding["jumlah_transaksi"]},
-            {"Jenis": "Pembanding", "Metrik": "Tiket terjual", "Nilai": pembanding["jumlah_tiket"]},
-            {"Jenis": "Pembanding", "Metrik": "Pendapatan aktif", "Nilai": pembanding["pendapatan"]},
-        ]
-    )
-    for rute in periode["rute"]:
-        data_csv.append(
-            {
-                "Jenis": "Rute periode",
-                "Metrik": rute["rute"],
-                "Nilai": (
-                    f"{rute['jumlah_transaksi']} transaksi; "
-                    f"{rute['jumlah_tiket']} tiket; "
-                    f"{rupiah(rute['pendapatan'])}"
-                ),
-            }
+    for index, metrik in enumerate(metrik_kondisi):
+        nilai = (
+            rupiah(metrik["nilai"])
+            if metrik["satuan"].startswith("Rp")
+            else str(metrik["nilai"])
         )
+        with kolom[index % 3]:
+            ui.metrik(
+                metrik["label"],
+                nilai,
+                f"Ringkasan transaksi aktif · {metrik['satuan']}",
+            )
+
+    prioritas = db.prioritas_keberangkatan()
+    data_csv = _baris_csv_dashboard(
+        tanggal_dari,
+        tanggal_sampai,
+        pembanding_dari,
+        pembanding_sampai,
+        metrik_periode,
+        metrik_kondisi,
+        periode["rute"],
+        prioritas,
+    )
     ui.judul_bagian(
         "Rute pada periode terpilih",
         "Jumlah tiket aktif per rute · satuan tiket",
@@ -157,7 +374,7 @@ def _render_dashboard_owner() -> None:
     if periode["rute"]:
         rute_df = pd.DataFrame(periode["rute"])
         grafik = rute_df.set_index("rute")[["jumlah_tiket"]]
-        grafik.columns = ["Tiket terjual"]
+        grafik.columns = ["Tiket terjual (tiket)"]
         st.bar_chart(grafik, color="#1e68af", height=260)
         tabel = rute_df[["rute", "jumlah_transaksi", "jumlah_tiket", "pendapatan"]].copy()
         tabel.columns = ["Rute", "Transaksi aktif", "Tiket terjual", "Pendapatan aktif (Rp)"]
@@ -181,25 +398,12 @@ def _render_dashboard_owner() -> None:
                     "Jadwal": item["kode_jadwal"] or "-",
                     "Tiket terjual": item["tiket_terjual"],
                     "Kursi kosong": item["kursi_kosong"],
-                    "Tindak lanjut": (
-                        "Promosikan jadwal" if item["kursi_kosong"] else "Pantau keberangkatan"
-                    ),
+                    "Tindak lanjut": _aksi_prioritas(item),
                 }
                 for item in prioritas
             ]
         )
         st.dataframe(tabel_prioritas, hide_index=True, width="stretch")
-        for item in prioritas:
-            data_csv.append(
-                {
-                    "Jenis": "Prioritas saat ini",
-                    "Metrik": (
-                        f"{item['kode_jadwal'] or item['kode_rute']} "
-                        f"{item['tanggal_keberangkatan']} {item['jam_keberangkatan']}"
-                    ),
-                    "Nilai": f"{item['kursi_kosong']} kursi kosong; promosikan jadwal",
-                }
-            )
     else:
         st.info("Tidak ada keberangkatan dalam 7 hari ke depan untuk diprioritaskan.")
 
