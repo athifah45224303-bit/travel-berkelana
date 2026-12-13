@@ -303,10 +303,9 @@ def render() -> None:
             alasan_batal = st.text_area(
                 "Alasan pembatalan",
                 key=f"alasan_batal_{detail['id_pemesanan']}",
-                min_chars=3,
                 max_chars=500,
                 placeholder="Tuliskan alasan pembatalan",
-            )
+            ) or ""
             kiri, kanan = st.columns(2)
             if kiri.button(
                 "Ya, batalkan pemesanan",
