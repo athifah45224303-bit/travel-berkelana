@@ -154,6 +154,16 @@ def buat_teks_nota(data: dict[str, Any]) -> str:
             if data.get("status_pemesanan") == "batal"
             else []
         ),
+        *(
+            [
+                f"Dibatalkan pada: {waktu_lengkap(data['dibatalkan_pada'])}"
+                if data.get("dibatalkan_pada")
+                else "Dibatalkan pada: -",
+                f"Alasan         : {data.get('alasan_pembatalan') or '-'}",
+            ]
+            if data.get("status_pemesanan") == "batal"
+            else []
+        ),
         tipis,
         "PELANGGAN",
         f"Nama           : {data.get('nama_pelanggan', '-')}",
@@ -175,7 +185,7 @@ def buat_teks_nota(data: dict[str, Any]) -> str:
         garis,
         "Pembayaran dilakukan di loket.",
         "Simpan nota ini sebagai bukti pemesanan.",
-        "Pembatalan dapat dilakukan melalui petugas.",
+        "Pelanggan hanya dapat membatalkan sebelum waktu keberangkatan.",
         "",
         "Terima kasih telah memilih Berkelana Travel.",
         garis,

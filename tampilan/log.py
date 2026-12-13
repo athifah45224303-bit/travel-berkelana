@@ -5,12 +5,16 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+import auth
 import components as ui
 import database as db
 from utils import waktu_lengkap
 
 
 def render() -> None:
+    if auth.role_sekarang() not in ("admin", "pemilik"):
+        st.error("Role ini tidak memiliki akses ke log aktivitas.")
+        return
     ui.page_header(
         "Log Aktivitas",
         "Jejak audit perubahan data dan transaksi yang tersimpan otomatis oleh sistem.",

@@ -21,6 +21,15 @@ from utils import (
 
 
 def render() -> None:
+    role = auth.role_sekarang()
+    if role not in ("admin", "pelanggan"):
+        st.error("Role ini tidak memiliki akses ke riwayat transaksi terperinci.")
+        return
+    pelanggan = role == "pelanggan"
+    id_pelanggan_akun = auth.id_pelanggan_sekarang() if pelanggan else None
+    if pelanggan and not id_pelanggan_akun:
+        st.info("Profil Pelanggan belum tersedia. Hubungi Admin.")
+        return
     ui.page_header(
         "Riwayat Pemesanan",
         "Cari transaksi, buka detail dan nota, lalu batalkan bila diperlukan.",
@@ -81,6 +90,7 @@ def render() -> None:
         }[status_filter],
         tanggal_dari=tanggal_dari,
         tanggal_sampai=tanggal_sampai,
+        id_pelanggan=id_pelanggan_akun,
     )
 
     aktif_data = [d for d in data if d["status_pemesanan"] == "aktif"]
@@ -124,6 +134,10 @@ def render() -> None:
             "Dibuat": df["dibuat_pada"].map(waktu_lengkap),
             "Dibuat oleh": df["dibuat_oleh"].fillna("-"),
             "Dibatalkan oleh": df["dibatalkan_oleh"].fillna("-"),
+            "Dibatalkan pada": df["dibatalkan_pada"].fillna("-").map(
+                lambda nilai: nilai if nilai == "-" else waktu_lengkap(nilai)
+            ),
+            "Alasan pembatalan": df["alasan_pembatalan"].fillna("-"),
         }
     )
     st.dataframe(
@@ -156,7 +170,7 @@ def render() -> None:
         ),
         key="pilih_pemesanan_riwayat",
     )
-    detail = db.ambil_pemesanan(pilihan)
+    detail = db.ambil_pemesanan(pilihan, id_pelanggan=id_pelanggan_akun)
 
     ui.kartu_perjalanan(detail)
 
@@ -190,6 +204,15 @@ def render() -> None:
                 else ""
             )
         )
+        if detail["status_pemesanan"] == "batal":
+            st.caption(
+                f"Dibatalkan pada: {waktu_lengkap(detail['dibatalkan_pada'])}"
+                if detail.get("dibatalkan_pada")
+                else "Waktu pembatalan belum tercatat."
+            )
+            st.caption(
+                f"Alasan pembatalan: {detail.get('alasan_pembatalan') or 'Belum tercatat'}"
+            )
         if jadwal_sudah_lewat(detail["tanggal_keberangkatan"], detail["jam_keberangkatan"]):
             st.info("Jadwal keberangkatan transaksi ini sudah terlewati.")
 
@@ -226,16 +249,23 @@ def render() -> None:
                 "Pemesanan ini sudah dibatalkan. Nota dan rincian tetap tersimpan "
                 "di riwayat; kursi sudah tersedia kembali."
             )
-        elif not auth.boleh_akses("Pemesanan Tiket"):
+        elif not (
+            auth.role_sekarang() == "admin"
+            or auth.role_sekarang() == "pelanggan"
+        ):
             st.info(
-                "Role Pemilik hanya dapat melihat riwayat dan unduhan; pembatalan "
-                "memerlukan role Admin atau Petugas Loket."
+                "Pembatalan hanya tersedia untuk Admin atau pemilik pemesanan."
             )
         else:
             st.markdown(
                 "Pembatalan mengubah status transaksi menjadi batal. Nota dan "
                 "rinciannya tetap tersimpan, sementara kursi tersedia kembali. "
-                "Pengembalian dana dilakukan di luar sistem."
+                + (
+                    "Pelanggan hanya dapat membatalkan sebelum waktu keberangkatan. "
+                    if pelanggan
+                    else ""
+                )
+                + "Pengembalian dana dilakukan di luar sistem."
             )
         kunci_konfirmasi = f"konfirmasi_batal_{detail['id_pemesanan']}"
         if st.button(
@@ -244,7 +274,10 @@ def render() -> None:
             type="secondary",
             disabled=(
                 detail["status_pemesanan"] == "batal"
-                or not auth.boleh_akses("Pemesanan Tiket")
+                or not (
+                    auth.role_sekarang() == "admin"
+                    or auth.role_sekarang() == "pelanggan"
+                )
             ),
         ):
             st.session_state[kunci_konfirmasi] = True
@@ -252,7 +285,10 @@ def render() -> None:
         if (
             st.session_state.get(kunci_konfirmasi)
             and detail["status_pemesanan"] == "aktif"
-            and auth.boleh_akses("Pemesanan Tiket")
+            and (
+                auth.role_sekarang() == "admin"
+                or auth.role_sekarang() == "pelanggan"
+            )
         ):
             st.error(
                 f"Pemesanan **{detail['kode_pemesanan']}** atas nama "
@@ -264,16 +300,26 @@ def render() -> None:
                 f"{detail['nomor_kursi']} ({detail['jumlah_pesan_tiket']} tiket), "
                 f"total {rupiah(detail['total_harga'])}."
             )
+            alasan_batal = st.text_area(
+                "Alasan pembatalan",
+                key=f"alasan_batal_{detail['id_pemesanan']}",
+                min_chars=3,
+                max_chars=500,
+                placeholder="Tuliskan alasan pembatalan",
+            )
             kiri, kanan = st.columns(2)
             if kiri.button(
                 "Ya, batalkan pemesanan",
                 type="primary",
                 key=f"ya_batal_{detail['id_pemesanan']}",
+                disabled=len(alasan_batal.strip()) < 3,
             ):
                 try:
                     db.batalkan_pemesanan(
                         detail["id_pemesanan"],
+                        alasan=alasan_batal,
                         aktor=auth.pengguna_sekarang(),
+                        id_user=auth.id_pengguna_sekarang() if pelanggan else None,
                     )
                 except db.KesalahanBisnis as exc:
                     st.error(str(exc))

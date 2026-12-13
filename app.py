@@ -43,7 +43,6 @@ def _siapkan_aplikasi() -> bool:
     db.init_db()
     return True
 
-
 _siapkan_aplikasi()
 
 ui.terapkan_css()
@@ -86,24 +85,24 @@ with st.sidebar:
         key="navigasi_utama",
     )
 
-    try:
+    if auth.role_sekarang() == "admin":
         ringkas = db.ringkasan_dashboard()
         ringkasan_sidebar = (
             f"<b>{ringkas['total_pemesanan']} pemesanan aktif</b><br>"
             f"{ringkas['total_tiket']} tiket · {ringkas['rute_aktif']} rute aktif<br>"
             f"Pendapatan {rupiah(ringkas['total_pendapatan'])}"
         )
-    except Exception:
-        ringkasan_sidebar = "Database sedang disiapkan."
-
-    st.divider()
-    ui.sidebar_note(
-        f"<b>{tanggal_indo(date.today())}</b><br><br>{ringkasan_sidebar}"
-    )
+        st.divider()
+        ui.sidebar_note(
+            f"<b>{tanggal_indo(date.today())}</b><br><br>{ringkasan_sidebar}"
+        )
+    else:
+        st.divider()
+        ui.sidebar_note(f"<b>{tanggal_indo(date.today())}</b>")
     st.caption("Database lokal: berkelana.db")
     st.caption(
         f"Masuk sebagai **{auth.pengguna_sekarang()}** "
-        f"· role **{auth.role_sekarang()}**"
+        f"· role **{auth.nama_role()}**"
     )
     if st.button("Keluar", width="stretch", key="tombol_keluar"):
         db.catat_logout_pengguna(int(st.session_state[auth.KUNCI_ID]))
@@ -111,4 +110,7 @@ with st.sidebar:
         st.rerun()
 
 ui.tampilkan_flash()
-HALAMAN_TERSEDIA[halaman]()
+with db.konteks_otorisasi(
+    auth.role_sekarang(), auth.id_pengguna_sekarang()
+):
+    HALAMAN_TERSEDIA[halaman]()

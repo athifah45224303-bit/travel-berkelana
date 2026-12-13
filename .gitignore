@@ -4,3 +4,4 @@ __pycache__/
 berkelana.db
 berkelana.db-wal
 berkelana.db-shm
+.streamlit/secrets.toml

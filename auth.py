@@ -8,6 +8,8 @@ kecocokan saat pengguna login.
 from __future__ import annotations
 
 from datetime import datetime
+import os
+import secrets
 from typing import Any
 
 import bcrypt
@@ -15,7 +17,7 @@ import streamlit as st
 
 import database as db
 
-# Cost factor bcrypt. Higher = more secure but slower to compute.
+# Cost factor bcrypt. Higher = more secure but slower to compute. xc
 COST_BCRYPT = 12
 
 PANJANG_MIN_PASSWORD = 8
@@ -39,19 +41,23 @@ MENU_PER_ROLE = {
         "Kelola Pengguna",
         "Kreator",
     },
-    "petugas": {
+    "pemilik": {
         "Dashboard",
-        "Pelanggan",
+        "Log Aktivitas",
+        "Kelola Pengguna",
+        "Kreator",
+    },
+    "pelanggan": {
         "Pemesanan Tiket",
         "Riwayat Pemesanan",
         "Kreator",
     },
-    "pemilik": {
-        "Dashboard",
-        "Riwayat Pemesanan",
-        "Log Aktivitas",
-        "Kreator",
-    },
+}
+
+LABEL_ROLE = {
+    "admin": "Admin",
+    "pemilik": "Owner",
+    "pelanggan": "Pelanggan",
 }
 
 
@@ -90,20 +96,53 @@ def verify_password(password: str, password_hash: str) -> bool:
 def buat_akun(
     username: str,
     password: str,
-    role: str = "petugas",
+    role: str = "admin",
     disetujui: bool = True,
 ) -> dict[str, Any]:
     """Membuat akun pengguna baru dari password mentah."""
     return db.buat_pengguna(username, hash_password(password), role, disetujui)
 
 
-def daftar_mandiri(username: str, password: str) -> dict[str, Any]:
-    """Daftarkan Admin pertama atau Petugas yang menunggu persetujuan."""
-    return db.buat_pengguna(
-        username,
-        hash_password(password),
-        pendaftaran_mandiri=True,
+def daftar_mandiri(
+    username: str, password: str, nama: str, telepon: str
+) -> dict[str, Any]:
+    """Daftarkan Pelanggan yang menunggu persetujuan Admin."""
+    return db.daftar_pelanggan_mandiri(
+        username, hash_password(password), nama, telepon
     )
+
+
+def kode_setup_owner() -> str:
+    """Baca kode bootstrap dari environment atau Streamlit secrets."""
+    kode = os.environ.get("BERKELANA_OWNER_SETUP_CODE")
+    if kode:
+        return kode
+    try:
+        return str(st.secrets["owner_setup_code"])
+    except (KeyError, FileNotFoundError, AttributeError):
+        return ""
+
+
+def buat_owner_awal(
+    kode: str, username: str, password: str
+) -> dict[str, Any]:
+    """Buat akun Owner awal hanya dengan kode rahasia konfigurasi."""
+    kode_terkonfigurasi = kode_setup_owner()
+    if not kode_terkonfigurasi:
+        raise KesalahanAutentikasi(
+            "Kode setup Owner belum dikonfigurasi oleh pengelola aplikasi."
+        )
+    if not secrets.compare_digest(
+        kode.encode("utf-8"), kode_terkonfigurasi.encode("utf-8")
+    ):
+        raise KesalahanAutentikasi("Kode setup Owner tidak valid.")
+    return db.buat_owner_awal(username, hash_password(password))
+
+
+def buat_admin_awal(
+    id_owner: int, username: str, password: str
+) -> dict[str, Any]:
+    return db.buat_admin_awal(id_owner, username, hash_password(password))
 
 
 def ganti_password(id_user: int, password_lama: str, password_baru: str) -> None:
@@ -123,7 +162,7 @@ def buka_sesi(pengguna: dict[str, Any]) -> dict[str, Any]:
     db.catat_login_pengguna(pengguna["id_user"])
     st.session_state[KUNCI_ID] = pengguna["id_user"]
     st.session_state[KUNCI_USERNAME] = pengguna["username"]
-    st.session_state[KUNCI_ROLE] = pengguna.get("role", "petugas")
+    st.session_state[KUNCI_ROLE] = pengguna.get("role", "")
     st.session_state[KUNCI_LOGIN_AT] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return pengguna
 
@@ -174,13 +213,29 @@ def pengguna_sekarang() -> str:
     return str(st.session_state.get(KUNCI_USERNAME, "-"))
 
 
+def id_pengguna_sekarang() -> int | None:
+    id_user = st.session_state.get(KUNCI_ID)
+    return int(id_user) if id_user else None
+
+
+def id_pelanggan_sekarang() -> int | None:
+    id_user = id_pengguna_sekarang()
+    return db.id_pelanggan_pengguna(id_user) if id_user else None
+
+
 def role_sekarang() -> str:
     """Role akun pengguna yang sedang login."""
-    return str(st.session_state.get(KUNCI_ROLE, "petugas"))
+    return str(st.session_state.get(KUNCI_ROLE, ""))
+
+
+def nama_role(role: str | None = None) -> str:
+    return LABEL_ROLE.get(role or role_sekarang(), "Tidak diketahui")
 
 
 def boleh_akses(menu: str) -> bool:
     """Memeriksa apakah role sesi saat ini boleh membuka menu tertentu."""
+    if role_sekarang() == "pemilik" and menu == "Kelola Pengguna":
+        return not db.ada_admin()
     return menu in MENU_PER_ROLE.get(role_sekarang(), set())
 
 

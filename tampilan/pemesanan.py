@@ -43,72 +43,101 @@ def _tampilkan_nota_terakhir() -> None:
 
 
 def render() -> None:
+    role = auth.role_sekarang()
+    if role not in ("admin", "pelanggan"):
+        st.error("Role ini tidak memiliki akses ke pemesanan.")
+        return
+    pelanggan = role == "pelanggan"
     ui.page_header(
         "Pemesanan Tiket",
-        "Pilih pelanggan, rute, jadwal, dan kursi. Sistem menghitung total secara otomatis.",
+        (
+            "Pilih rute, jadwal, dan kursi untuk profil Anda."
+            if pelanggan
+            else "Pilih pelanggan, rute, jadwal, dan kursi. Sistem menghitung total secara otomatis."
+        ),
     )
     _tampilkan_nota_terakhir()
 
     # ------------------------------------------------------------------
     # Pelanggan
     # ------------------------------------------------------------------
-    ui.judul_bagian("1 · Pelanggan", "Pilih pelanggan terdaftar atau tambahkan baru")
-    with st.expander("Pelanggan baru belum terdaftar?"):
-        with st.form("form_pelanggan_cepat", clear_on_submit=True):
-            kiri, kanan = st.columns(2)
-            nama_baru = kiri.text_input(
-                "Nama pelanggan *",
-                placeholder="Contoh: Andi Pratama",
-                key="cepat_nama",
-            )
-            telepon_baru = kanan.text_input(
-                "Nomor telepon *",
-                placeholder="Contoh: 081234567890",
-                key="cepat_telepon",
-            )
-            tambah = st.form_submit_button("Tambah & pilih pelanggan", type="primary")
-        if tambah:
-            try:
-                baru = db.tambah_pelanggan(nama_baru, telepon_baru)
-            except db.KesalahanBisnis as exc:
-                st.error(str(exc))
-            else:
-                st.session_state["pilih_pelanggan_pemesanan"] = baru["id_pelanggan"]
-                ui.set_flash(
-                    "success",
-                    f"Pelanggan {baru['kode_pelanggan']} — {baru['nama_pelanggan']} "
-                    "berhasil ditambahkan dan otomatis dipilih.",
-                )
-                st.rerun()
-
-    pelanggan_list = db.daftar_pelanggan()
-    if not pelanggan_list:
-        st.warning(
-            "Belum ada pelanggan. Tambahkan pelanggan terlebih dahulu melalui panel di atas."
-        )
+    id_pelanggan_akun = auth.id_pelanggan_sekarang() if pelanggan else None
+    pelanggan_akun = (
+        db.ambil_pelanggan(id_pelanggan_akun) if id_pelanggan_akun else None
+    )
+    if pelanggan and not pelanggan_akun:
+        st.info("Profil Pelanggan belum tersedia. Hubungi Admin untuk melengkapi persetujuan akun.")
         return
 
-    peta_pelanggan = {p["id_pelanggan"]: p for p in pelanggan_list}
-    id_pelanggan = st.selectbox(
-        "Pelanggan *",
-        options=list(peta_pelanggan),
-        index=None,
-        placeholder="Ketik untuk mencari nama, kode, atau nomor telepon...",
-        format_func=lambda pid: (
-            f"{peta_pelanggan[pid]['kode_pelanggan']} · "
-            f"{peta_pelanggan[pid]['nama_pelanggan']} · "
-            f"{peta_pelanggan[pid]['nomor_telepon']}"
-        ),
-        key="pilih_pelanggan_pemesanan",
+    ui.judul_bagian(
+        "1 · Profil Anda" if pelanggan else "1 · Pelanggan",
+        "Pemesanan akan dicatat atas nama akun Anda."
+        if pelanggan
+        else "Pilih pelanggan terdaftar atau tambahkan baru",
     )
-    if id_pelanggan:
-        p = peta_pelanggan[id_pelanggan]
-        st.caption(
-            f"{p['nomor_telepon']} · {p['jumlah_pemesanan']} pemesanan sebelumnya · "
-            f"total belanja {rupiah(p['total_belanja'])}"
+    if pelanggan:
+        id_pelanggan = pelanggan_akun["id_pelanggan"]
+        peta_pelanggan = {id_pelanggan: pelanggan_akun}
+        st.info(
+            f"{pelanggan_akun['nama_pelanggan']} · {pelanggan_akun['nomor_telepon']}"
         )
     else:
-        st.caption("Pelanggan wajib dipilih sebelum pemesanan dapat disimpan.")
+        with st.expander("Pelanggan baru belum terdaftar?"):
+            with st.form("form_pelanggan_cepat", clear_on_submit=True):
+                kiri, kanan = st.columns(2)
+                nama_baru = kiri.text_input(
+                    "Nama pelanggan *",
+                    placeholder="Contoh: Andi Pratama",
+                    key="cepat_nama",
+                )
+                telepon_baru = kanan.text_input(
+                    "Nomor telepon *",
+                    placeholder="Contoh: 081234567890",
+                    key="cepat_telepon",
+                )
+                tambah = st.form_submit_button("Tambah & pilih pelanggan", type="primary")
+            if tambah:
+                try:
+                    baru = db.tambah_pelanggan(nama_baru, telepon_baru)
+                except db.KesalahanBisnis as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state["pilih_pelanggan_pemesanan"] = baru["id_pelanggan"]
+                    ui.set_flash(
+                        "success",
+                        f"Pelanggan {baru['kode_pelanggan']} — {baru['nama_pelanggan']} "
+                        "berhasil ditambahkan dan otomatis dipilih.",
+                    )
+                    st.rerun()
+
+        pelanggan_list = db.daftar_pelanggan()
+        if not pelanggan_list:
+            st.warning(
+                "Belum ada pelanggan. Tambahkan pelanggan terlebih dahulu melalui panel di atas."
+            )
+            return
+
+        peta_pelanggan = {p["id_pelanggan"]: p for p in pelanggan_list}
+        id_pelanggan = st.selectbox(
+            "Pelanggan *",
+            options=list(peta_pelanggan),
+            index=None,
+            placeholder="Ketik untuk mencari nama, kode, atau nomor telepon...",
+            format_func=lambda pid: (
+                f"{peta_pelanggan[pid]['kode_pelanggan']} · "
+                f"{peta_pelanggan[pid]['nama_pelanggan']} · "
+                f"{peta_pelanggan[pid]['nomor_telepon']}"
+            ),
+            key="pilih_pelanggan_pemesanan",
+        )
+        if id_pelanggan:
+            p = peta_pelanggan[id_pelanggan]
+            st.caption(
+                f"{p['nomor_telepon']} · {p['jumlah_pemesanan']} pemesanan sebelumnya · "
+                f"total belanja {rupiah(p['total_belanja'])}"
+            )
+        else:
+            st.caption("Pelanggan wajib dipilih sebelum pemesanan dapat disimpan.")
 
     # ------------------------------------------------------------------
     # Rute dan jadwal
@@ -359,6 +388,7 @@ def render() -> None:
                     jam=jam,
                     id_kursi=id_kursi,
                     aktor=auth.pengguna_sekarang(),
+                    id_user=auth.id_pengguna_sekarang() if pelanggan else None,
                 )
             except db.KesalahanBisnis as exc:
                 st.error(str(exc))

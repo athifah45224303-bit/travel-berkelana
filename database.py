@@ -10,10 +10,13 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from contextvars import ContextVar
 from contextlib import contextmanager
+from functools import wraps
+from calendar import monthrange
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence, TypeVar
 
 BASE_DIR = Path(__file__).resolve().parent
 NAMA_FILE_DATABASE = "berkelana.db"
@@ -29,6 +32,53 @@ JAM_KEBERANGKATAN: tuple[time, ...] = (time(7, 0), time(12, 0), time(17, 0))
 
 class KesalahanBisnis(Exception):
     """Kesalahan yang berasal dari aturan bisnis dan aman ditampilkan ke pengguna."""
+
+
+_KONTEKS_AKTOR: ContextVar[tuple[str, int | None] | None] = ContextVar(
+    "berkelana_aktor", default=None
+)
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+@contextmanager
+def konteks_otorisasi(role: str, id_user: int | None):
+    """Pasang identitas sesi untuk pemeriksaan izin di lapisan database."""
+    token = _KONTEKS_AKTOR.set((role, id_user))
+    try:
+        yield
+    finally:
+        _KONTEKS_AKTOR.reset(token)
+
+
+def _wajib_role(*role_diizinkan: str) -> tuple[str, int | None]:
+    aktor = _KONTEKS_AKTOR.get()
+    if aktor is None or aktor[0] not in role_diizinkan:
+        raise KesalahanBisnis("Akses ditolak: role tidak diizinkan melakukan tindakan ini.")
+    return aktor
+
+
+def _wajib_pelanggan_sesi(id_user: int | None) -> None:
+    aktor = _wajib_role("pelanggan")
+    if id_user is None or aktor[1] != id_user:
+        raise KesalahanBisnis("Akses ditolak: sesi Pelanggan tidak valid.")
+
+
+def _wajib_pengguna_sesi(id_user: int) -> None:
+    aktor = _KONTEKS_AKTOR.get()
+    if aktor is None or aktor[1] != id_user:
+        raise KesalahanBisnis("Akses ditolak: hanya pemilik akun yang dapat melakukan tindakan ini.")
+
+
+def _perlu_role(*role_diizinkan: str) -> Callable[[_F], _F]:
+    def dekorator(fungsi: _F) -> _F:
+        @wraps(fungsi)
+        def terbungkus(*args: Any, **kwargs: Any) -> Any:
+            _wajib_role(*role_diizinkan)
+            return fungsi(*args, **kwargs)
+
+        return terbungkus  # type: ignore[return-value]
+
+    return dekorator
 
 
 def lokasi_database() -> Path:
@@ -135,6 +185,8 @@ CREATE TABLE IF NOT EXISTS pemesanan (
                            CHECK (status_pemesanan IN ('aktif', 'batal')),
     dibuat_oleh            TEXT,
     dibatalkan_oleh        TEXT,
+    dibatalkan_pada        TEXT,
+    alasan_pembatalan      TEXT,
     dibuat_pada            TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     CHECK (total_harga = jumlah_pesan_tiket * harga_saat_pemesanan)
 );
@@ -172,9 +224,13 @@ CREATE TABLE IF NOT EXISTS pengguna (
                    CHECK (length(trim(username)) > 0),
     password_hash  TEXT NOT NULL CHECK (length(password_hash) > 0),
     role           TEXT NOT NULL DEFAULT 'admin'
-                   CHECK (role IN ('admin', 'petugas', 'pemilik')),
+                   CHECK (role IN ('admin', 'pemilik', 'pelanggan')),
     aktif          INTEGER NOT NULL DEFAULT 1 CHECK (aktif IN (0, 1)),
     disetujui      INTEGER NOT NULL DEFAULT 1 CHECK (disetujui IN (0, 1)),
+    id_pelanggan   INTEGER REFERENCES pelanggan (id_pelanggan)
+                   ON UPDATE CASCADE ON DELETE SET NULL,
+    nama_pendaftaran TEXT,
+    telepon_pendaftaran TEXT,
     dibuat_pada    TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     login_terakhir TEXT
 );
@@ -402,7 +458,6 @@ def _pastikan_jadwal(conn: sqlite3.Connection) -> None:
 
 def init_db(seed: bool = True) -> None:
     """Membuat skema, kursi awal, dan (opsional) data contoh pada database baru."""
-    database_baru = not lokasi_database().exists()
     with koneksi() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SKEMA)
@@ -415,7 +470,7 @@ def init_db(seed: bool = True) -> None:
                 "ALTER TABLE pemesanan ADD COLUMN status_pemesanan TEXT "
                 "NOT NULL DEFAULT 'aktif' CHECK (status_pemesanan IN ('aktif', 'batal'))"
             )
-        for kolom in ("dibuat_oleh", "dibatalkan_oleh"):
+        for kolom in ("dibuat_oleh", "dibatalkan_oleh", "dibatalkan_pada", "alasan_pembatalan"):
             if kolom not in kolom_pemesanan:
                 conn.execute(f"ALTER TABLE pemesanan ADD COLUMN {kolom} TEXT")
 
@@ -433,47 +488,69 @@ def init_db(seed: bool = True) -> None:
                 "ALTER TABLE pengguna ADD COLUMN disetujui INTEGER "
                 "NOT NULL DEFAULT 1 CHECK (disetujui IN (0, 1))"
             )
+        skema_pengguna = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pengguna'"
+        ).fetchone()["sql"].lower()
         if "role" not in kolom_pengguna:
             conn.execute(
                 "ALTER TABLE pengguna ADD COLUMN role TEXT "
                 "NOT NULL DEFAULT 'admin' "
-                "CHECK (role IN ('admin', 'petugas', 'pemilik'))"
+                "CHECK (role IN ('admin', 'pemilik', 'pelanggan'))"
             )
-        else:
-            skema_pengguna = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pengguna'"
-            ).fetchone()["sql"].lower()
-            if "'supervisor'" in skema_pengguna:
-                conn.execute(
-                    """
-                    CREATE TABLE pengguna_migrasi (
-                        id_user INTEGER PRIMARY KEY AUTOINCREMENT,
-                        username TEXT NOT NULL COLLATE NOCASE UNIQUE
-                            CHECK (length(trim(username)) > 0),
-                        password_hash TEXT NOT NULL CHECK (length(password_hash) > 0),
-                        role TEXT NOT NULL DEFAULT 'admin'
-                            CHECK (role IN ('admin', 'petugas', 'pemilik')),
-                        aktif INTEGER NOT NULL DEFAULT 1 CHECK (aktif IN (0, 1)),
-                        disetujui INTEGER NOT NULL DEFAULT 1
-                            CHECK (disetujui IN (0, 1)),
-                        dibuat_pada TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-                        login_terakhir TEXT
-                    )
-                    """
+        if "id_pelanggan" not in kolom_pengguna:
+            conn.execute(
+                "ALTER TABLE pengguna ADD COLUMN id_pelanggan INTEGER "
+                "REFERENCES pelanggan (id_pelanggan) ON UPDATE CASCADE ON DELETE SET NULL"
+            )
+        if "nama_pendaftaran" not in kolom_pengguna:
+            conn.execute("ALTER TABLE pengguna ADD COLUMN nama_pendaftaran TEXT")
+        if "telepon_pendaftaran" not in kolom_pengguna:
+            conn.execute("ALTER TABLE pengguna ADD COLUMN telepon_pendaftaran TEXT")
+
+        if "'pelanggan'" not in skema_pengguna or "'petugas'" in skema_pengguna or "'supervisor'" in skema_pengguna:
+            kolom_pengguna = {
+                row["name"] for row in conn.execute("PRAGMA table_info(pengguna)").fetchall()
+            }
+            conn.execute(
+                """
+                CREATE TABLE pengguna_migrasi (
+                    id_user INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL COLLATE NOCASE UNIQUE
+                        CHECK (length(trim(username)) > 0),
+                    password_hash TEXT NOT NULL CHECK (length(password_hash) > 0),
+                    role TEXT NOT NULL DEFAULT 'admin'
+                        CHECK (role IN ('admin', 'pemilik', 'pelanggan')),
+                    aktif INTEGER NOT NULL DEFAULT 1 CHECK (aktif IN (0, 1)),
+                    disetujui INTEGER NOT NULL DEFAULT 1
+                        CHECK (disetujui IN (0, 1)),
+                    id_pelanggan INTEGER REFERENCES pelanggan (id_pelanggan)
+                        ON UPDATE CASCADE ON DELETE SET NULL,
+                    nama_pendaftaran TEXT,
+                    telepon_pendaftaran TEXT,
+                    dibuat_pada TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+                    login_terakhir TEXT
                 )
-                conn.execute(
-                    """
-                    INSERT INTO pengguna_migrasi
-                        (id_user, username, password_hash, role, aktif, disetujui,
-                         dibuat_pada, login_terakhir)
-                    SELECT id_user, username, password_hash,
-                           CASE WHEN role = 'supervisor' THEN 'pemilik' ELSE role END,
-                           aktif, disetujui, dibuat_pada, login_terakhir
-                    FROM pengguna
-                    """
-                )
-                conn.execute("DROP TABLE pengguna")
-                conn.execute("ALTER TABLE pengguna_migrasi RENAME TO pengguna")
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO pengguna_migrasi
+                    (id_user, username, password_hash, role, aktif, disetujui,
+                     id_pelanggan, nama_pendaftaran, telepon_pendaftaran,
+                     dibuat_pada, login_terakhir)
+                SELECT id_user, username, password_hash,
+                       CASE role
+                           WHEN 'petugas' THEN 'admin'
+                           WHEN 'supervisor' THEN 'pemilik'
+                           ELSE role
+                       END,
+                       aktif, disetujui, id_pelanggan, nama_pendaftaran,
+                       telepon_pendaftaran, dibuat_pada, login_terakhir
+                FROM pengguna
+                """
+            )
+            conn.execute("DROP TABLE pengguna")
+            conn.execute("ALTER TABLE pengguna_migrasi RENAME TO pengguna")
         _pastikan_counter(conn)
 
         jumlah_kursi = conn.execute("SELECT COUNT(*) AS n FROM kursi").fetchone()["n"]
@@ -487,7 +564,10 @@ def init_db(seed: bool = True) -> None:
         jumlah_pelanggan = conn.execute(
             "SELECT COUNT(*) AS n FROM pelanggan"
         ).fetchone()["n"]
-        if seed and database_baru and jumlah_pelanggan == 0:
+        jumlah_pengguna = conn.execute(
+            "SELECT COUNT(*) AS n FROM pengguna"
+        ).fetchone()["n"]
+        if seed and jumlah_pelanggan == 0 and jumlah_pengguna == 0:
             _isi_data_contoh(conn)
 
         _pastikan_jadwal(conn)
@@ -531,6 +611,9 @@ def _isi_data_contoh(conn: sqlite3.Connection) -> None:
     }
 
     hari_ini = date.today()
+    bulan_ini = hari_ini.replace(day=1)
+    bulan_lalu = (bulan_ini - timedelta(days=1)).replace(day=1)
+    dua_bulan_lalu = (bulan_lalu - timedelta(days=1)).replace(day=1)
 
     contoh_pemesanan = [
         ("P001", "SY001", -18, ["K1", "K2"]),
@@ -548,9 +631,11 @@ def _isi_data_contoh(conn: sqlite3.Connection) -> None:
         ("P003", "SP001", 14, ["K5", "K6"]),
         ("P006", "SJ003", 4, ["K4"]),
     ]
-    for kode_pelanggan, kode_jadwal, offset, daftar_kursi in contoh_pemesanan:
+    for index, (kode_pelanggan, kode_jadwal, offset, daftar_kursi) in enumerate(
+        contoh_pemesanan
+    ):
         jadwal_item = jadwal[kode_jadwal]
-        _buat_pemesanan_internal(
+        detail = _buat_pemesanan_internal(
             conn,
             id_pelanggan=pelanggan[kode_pelanggan],
             id_rute=jadwal_item["id_rute"],
@@ -560,6 +645,48 @@ def _isi_data_contoh(conn: sqlite3.Connection) -> None:
             validasi_waktu=False,
             catat_log=False,
         )
+        bulan_transaksi = (
+            dua_bulan_lalu if index < 5 else bulan_lalu if index < 10 else bulan_ini
+        )
+        hari_transaksi = min(
+            4 + (index % 4) * 5,
+            monthrange(bulan_transaksi.year, bulan_transaksi.month)[1],
+        )
+        if bulan_transaksi == bulan_ini:
+            hari_transaksi = min(hari_transaksi, max(1, hari_ini.day - 1))
+        waktu_dibuat = datetime.combine(
+            bulan_transaksi.replace(day=hari_transaksi), time(10, 0)
+        )
+        conn.execute(
+            "UPDATE pemesanan SET dibuat_pada = ? WHERE id_pemesanan = ?",
+            (waktu_dibuat.strftime("%Y-%m-%d %H:%M:%S"), detail["id_pemesanan"]),
+        )
+        if index in (1, 8):
+            waktu_batal = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            alasan = (
+                "Perubahan rencana perjalanan"
+                if index == 1
+                else "Jadwal perjalanan berubah"
+            )
+            conn.execute(
+                """
+                UPDATE pemesanan
+                SET status_pemesanan = 'batal',
+                    dibatalkan_oleh = 'admin_demo',
+                    dibatalkan_pada = ?,
+                    alasan_pembatalan = ?
+                WHERE id_pemesanan = ?
+                """,
+                (waktu_batal, alasan, detail["id_pemesanan"]),
+            )
+            _catat_log(
+                conn,
+                "BATAL",
+                "PEMESANAN",
+                detail["kode_pemesanan"],
+                f"Data simulasi dibatalkan. Alasan: {alasan}.",
+                aktor="admin_demo",
+            )
 
     _catat_log(
         conn,
@@ -575,7 +702,7 @@ def _isi_data_contoh(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 
 POLA_USERNAME = re.compile(r"^[A-Za-z0-9._-]{3,30}$")
-ROLE_PENGGUNA = ("admin", "petugas", "pemilik")
+ROLE_PENGGUNA = ("admin", "pemilik", "pelanggan")
 
 
 def _validasi_username(
@@ -611,12 +738,12 @@ def _validasi_role(role: str) -> str:
     return role_bersih
 
 
+@_perlu_role("admin")
 def buat_pengguna(
     username: str,
     password_hash: str,
-    role: str = "petugas",
+    role: str = "admin",
     disetujui: bool = True,
-    pendaftaran_mandiri: bool = False,
 ) -> dict[str, Any]:
     """Menambahkan akun pengguna baru. Password harus sudah di-hash."""
     if not password_hash:
@@ -625,13 +752,10 @@ def buat_pengguna(
         conn.execute("BEGIN IMMEDIATE")
         username_bersih = _validasi_username(conn, username)
         role_bersih = _validasi_role(role)
-        jumlah = conn.execute("SELECT COUNT(*) AS n FROM pengguna").fetchone()["n"]
-        if pendaftaran_mandiri:
-            role_bersih = "admin" if jumlah == 0 else "petugas"
-            disetujui = jumlah == 0
-        elif jumlah == 0:
-            role_bersih = "admin"
-            disetujui = True
+        if role_bersih == "pelanggan":
+            raise KesalahanBisnis(
+                "Akun Pelanggan harus dibuat melalui pendaftaran Pelanggan."
+            )
         cur = conn.execute(
             "INSERT INTO pengguna (username, password_hash, role, disetujui) "
             "VALUES (?, ?, ?, ?)",
@@ -651,12 +775,158 @@ def buat_pengguna(
         return dict(row)
 
 
+def buat_owner_awal(username: str, password_hash: str) -> dict[str, Any]:
+    """Buat akun Owner hanya jika database belum memiliki akun."""
+    if not password_hash:
+        raise KesalahanBisnis("Hash password tidak boleh kosong.")
+    with koneksi() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        jumlah = conn.execute("SELECT COUNT(*) FROM pengguna").fetchone()[0]
+        if jumlah:
+            raise KesalahanBisnis("Setup Owner sudah selesai.")
+        username_bersih = _validasi_username(conn, username)
+        cur = conn.execute(
+            "INSERT INTO pengguna (username, password_hash, role, disetujui) "
+            "VALUES (?, ?, 'pemilik', 1)",
+            (username_bersih, password_hash),
+        )
+        _catat_log(
+            conn,
+            "SETUP",
+            "PENGGUNA",
+            username_bersih,
+            f"Membuat akun Owner awal {username_bersih}.",
+            aktor=username_bersih,
+        )
+        return dict(
+            conn.execute(
+                "SELECT * FROM pengguna WHERE id_user = ?", (cur.lastrowid,)
+            ).fetchone()
+        )
+
+
+@_perlu_role("pemilik")
+def buat_admin_awal(
+    id_owner: int, username: str, password_hash: str
+) -> dict[str, Any]:
+    """Buat Admin pertama sekali oleh Owner yang sudah login."""
+    _wajib_pengguna_sesi(id_owner)
+    if not password_hash:
+        raise KesalahanBisnis("Hash password tidak boleh kosong.")
+    with koneksi() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        owner = conn.execute(
+            "SELECT username, role, aktif, disetujui FROM pengguna WHERE id_user = ?",
+            (id_owner,),
+        ).fetchone()
+        if not owner or owner["role"] != "pemilik" or not owner["aktif"] or not owner["disetujui"]:
+            raise KesalahanBisnis("Hanya Owner aktif yang dapat membuat Admin pertama.")
+        jumlah_admin = conn.execute(
+            "SELECT COUNT(*) FROM pengguna WHERE role = 'admin'"
+        ).fetchone()[0]
+        if jumlah_admin:
+            raise KesalahanBisnis("Admin pertama sudah dibuat.")
+        username_bersih = _validasi_username(conn, username)
+        cur = conn.execute(
+            "INSERT INTO pengguna (username, password_hash, role, disetujui) "
+            "VALUES (?, ?, 'admin', 1)",
+            (username_bersih, password_hash),
+        )
+        _catat_log(
+            conn,
+            "SETUP",
+            "PENGGUNA",
+            username_bersih,
+            f"Owner membuat akun Admin pertama {username_bersih}.",
+            aktor=owner["username"],
+        )
+        return dict(
+            conn.execute(
+                "SELECT * FROM pengguna WHERE id_user = ?", (cur.lastrowid,)
+            ).fetchone()
+        )
+
+
+def daftar_pelanggan_mandiri(
+    username: str, password_hash: str, nama: str, telepon: str
+) -> dict[str, Any]:
+    """Daftarkan akun Pelanggan yang belum dapat login sampai disetujui Admin."""
+    if not password_hash:
+        raise KesalahanBisnis("Hash password tidak boleh kosong.")
+    with koneksi() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        username_bersih = _validasi_username(conn, username)
+        nama_bersih = _bersihkan_teks(nama)
+        telepon_bersih = _bersihkan_teks(telepon)
+        if not nama_bersih:
+            raise KesalahanBisnis("Nama pelanggan wajib diisi.")
+        if not re.fullmatch(r"[0-9]+", telepon_bersih):
+            raise KesalahanBisnis(
+                "Nomor telepon hanya boleh berisi angka, tanpa spasi, tanda hubung, atau huruf."
+            )
+        profil = conn.execute(
+            "SELECT id_pelanggan FROM pelanggan "
+            "WHERE nama_pelanggan = ? COLLATE NOCASE AND nomor_telepon = ?",
+            (nama_bersih, telepon_bersih),
+        ).fetchone()
+        if profil:
+            sudah_tertaut = conn.execute(
+                "SELECT 1 FROM pengguna WHERE id_pelanggan = ?",
+                (profil["id_pelanggan"],),
+            ).fetchone()
+            if sudah_tertaut:
+                raise KesalahanBisnis(
+                    "Profil ini sudah terhubung ke akun. Hubungi Admin jika perlu bantuan."
+                )
+        pendaftaran_ganda = conn.execute(
+            "SELECT 1 FROM pengguna WHERE role = 'pelanggan' "
+            "AND disetujui = 0 AND nama_pendaftaran = ? COLLATE NOCASE "
+            "AND telepon_pendaftaran = ?",
+            (nama_bersih, telepon_bersih),
+        ).fetchone()
+        if pendaftaran_ganda:
+            raise KesalahanBisnis(
+                "Pendaftaran dengan nama dan nomor telepon tersebut sedang menunggu persetujuan."
+            )
+        cur = conn.execute(
+            """
+            INSERT INTO pengguna
+                (username, password_hash, role, disetujui,
+                 nama_pendaftaran, telepon_pendaftaran)
+            VALUES (?, ?, 'pelanggan', 0, ?, ?)
+            """,
+            (username_bersih, password_hash, nama_bersih, telepon_bersih),
+        )
+        _catat_log(
+            conn,
+            "DAFTAR",
+            "PENGGUNA",
+            username_bersih,
+            f"Pendaftaran akun Pelanggan {username_bersih} menunggu persetujuan.",
+            aktor=username_bersih,
+        )
+        return dict(
+            conn.execute(
+                "SELECT * FROM pengguna WHERE id_user = ?", (cur.lastrowid,)
+            ).fetchone()
+        )
+
+
 def daftar_pengguna() -> list[dict[str, Any]]:
     with koneksi() as conn:
         rows = conn.execute(
             "SELECT * FROM pengguna ORDER BY username COLLATE NOCASE"
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def ada_admin() -> bool:
+    with koneksi() as conn:
+        return bool(
+            conn.execute(
+                "SELECT 1 FROM pengguna WHERE role = 'admin' LIMIT 1"
+            ).fetchone()
+        )
 
 
 def cari_pengguna(username: str) -> dict[str, Any] | None:
@@ -676,6 +946,16 @@ def ambil_pengguna(id_user: int) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def id_pelanggan_pengguna(id_user: int) -> int | None:
+    with koneksi() as conn:
+        row = conn.execute(
+            "SELECT id_pelanggan FROM pengguna WHERE id_user = ? "
+            "AND role = 'pelanggan' AND aktif = 1 AND disetujui = 1",
+            (id_user,),
+        ).fetchone()
+        return int(row["id_pelanggan"]) if row and row["id_pelanggan"] else None
+
+
 def jumlah_pengguna_aktif() -> int:
     with koneksi() as conn:
         return int(
@@ -686,6 +966,7 @@ def jumlah_pengguna_aktif() -> int:
 
 
 def ubah_password_pengguna(id_user: int, password_hash_baru: str) -> None:
+    _wajib_pengguna_sesi(id_user)
     with koneksi() as conn:
         row = conn.execute(
             "SELECT * FROM pengguna WHERE id_user = ?", (id_user,)
@@ -705,6 +986,7 @@ def ubah_password_pengguna(id_user: int, password_hash_baru: str) -> None:
         )
 
 
+@_perlu_role("admin")
 def atur_status_pengguna(id_user: int, aktif: bool) -> dict[str, Any]:
     with koneksi() as conn:
         row = conn.execute(
@@ -738,6 +1020,7 @@ def atur_status_pengguna(id_user: int, aktif: bool) -> dict[str, Any]:
         return dict(updated)
 
 
+@_perlu_role("admin")
 def atur_role_pengguna(id_user: int, role: str) -> dict[str, Any]:
     with koneksi() as conn:
         row = conn.execute(
@@ -746,6 +1029,10 @@ def atur_role_pengguna(id_user: int, role: str) -> dict[str, Any]:
         if not row:
             raise KesalahanBisnis("Pengguna tidak ditemukan.")
         role_bersih = _validasi_role(role)
+        if role_bersih == "pelanggan" and not row["id_pelanggan"]:
+            raise KesalahanBisnis(
+                "Akun ini belum tertaut ke profil Pelanggan."
+            )
         if row["role"] == "admin" and role_bersih != "admin":
             jumlah_admin = conn.execute(
                 "SELECT COUNT(*) AS n FROM pengguna "
@@ -772,6 +1059,7 @@ def atur_role_pengguna(id_user: int, role: str) -> dict[str, Any]:
         return dict(updated)
 
 
+@_perlu_role("admin")
 def setujui_pengguna(
     id_user: int,
     aktor: str | None = None,
@@ -785,9 +1073,38 @@ def setujui_pengguna(
             raise KesalahanBisnis("Pengguna tidak ditemukan.")
         role_bersih = _validasi_role(role) if role is not None else row["role"]
         if not row["disetujui"]:
+            id_pelanggan = row["id_pelanggan"]
+            if role_bersih == "pelanggan":
+                nama = row["nama_pendaftaran"]
+                telepon = row["telepon_pendaftaran"]
+                if not nama or not telepon:
+                    raise KesalahanBisnis(
+                        "Pendaftaran Pelanggan tidak memiliki nama dan nomor telepon."
+                    )
+                pelanggan = conn.execute(
+                    "SELECT id_pelanggan FROM pelanggan "
+                    "WHERE nama_pelanggan = ? COLLATE NOCASE "
+                    "AND nomor_telepon = ?",
+                    (nama, telepon),
+                ).fetchone()
+                if pelanggan:
+                    id_pelanggan = pelanggan["id_pelanggan"]
+                else:
+                    id_pelanggan = _buat_pelanggan_internal(
+                        conn, nama, telepon, catat_log=False
+                    )["id_pelanggan"]
+                akun_tertaut = conn.execute(
+                    "SELECT 1 FROM pengguna WHERE id_pelanggan = ? AND id_user <> ?",
+                    (id_pelanggan, id_user),
+                ).fetchone()
+                if akun_tertaut:
+                    raise KesalahanBisnis(
+                        "Profil Pelanggan sudah tertaut ke akun lain."
+                    )
             conn.execute(
-                "UPDATE pengguna SET disetujui = 1, role = ? WHERE id_user = ?",
-                (role_bersih, id_user),
+                "UPDATE pengguna SET disetujui = 1, role = ?, id_pelanggan = ? "
+                "WHERE id_user = ?",
+                (role_bersih, id_pelanggan, id_user),
             )
             _catat_log(
                 conn,
@@ -803,7 +1120,11 @@ def setujui_pengguna(
         return dict(updated)
 
 
+@_perlu_role("admin")
 def hapus_pengguna(id_user: int) -> None:
+    aktor = _wajib_role("admin")
+    if aktor[1] == id_user:
+        raise KesalahanBisnis("Akun yang sedang digunakan tidak dapat dihapus.")
     with koneksi() as conn:
         row = conn.execute(
             "SELECT * FROM pengguna WHERE id_user = ?", (id_user,)
@@ -938,11 +1259,13 @@ def _buat_pelanggan_internal(
     return dict(row)
 
 
+@_perlu_role("admin")
 def tambah_pelanggan(nama: str, telepon: str) -> dict[str, Any]:
     with koneksi() as conn:
         return _buat_pelanggan_internal(conn, nama, telepon)
 
 
+@_perlu_role("admin")
 def ubah_pelanggan(id_pelanggan: int, nama: str, telepon: str) -> dict[str, Any]:
     with koneksi() as conn:
         lama = conn.execute(
@@ -969,6 +1292,7 @@ def ubah_pelanggan(id_pelanggan: int, nama: str, telepon: str) -> dict[str, Any]
         return dict(row)
 
 
+@_perlu_role("admin")
 def hapus_pelanggan(id_pelanggan: int) -> None:
     with koneksi() as conn:
         row = conn.execute(
@@ -976,6 +1300,13 @@ def hapus_pelanggan(id_pelanggan: int) -> None:
         ).fetchone()
         if not row:
             raise KesalahanBisnis("Pelanggan tidak ditemukan.")
+        akun = conn.execute(
+            "SELECT 1 FROM pengguna WHERE id_pelanggan = ?", (id_pelanggan,)
+        ).fetchone()
+        if akun:
+            raise KesalahanBisnis(
+                "Pelanggan ini tertaut ke akun pengguna dan tidak dapat dihapus."
+            )
         jumlah = conn.execute(
             "SELECT COUNT(*) AS n FROM pemesanan WHERE id_pelanggan = ?",
             (id_pelanggan,),
@@ -1031,7 +1362,19 @@ def ambil_pelanggan(id_pelanggan: int) -> dict[str, Any] | None:
     with koneksi() as conn:
         return _dict(
             conn.execute(
-                "SELECT * FROM pelanggan WHERE id_pelanggan = ?", (id_pelanggan,)
+                """
+                SELECT pl.*,
+                       COUNT(p.id_pemesanan) AS jumlah_pemesanan,
+                       COALESCE(SUM(p.total_harga), 0) AS total_belanja,
+                       COALESCE(SUM(p.jumlah_pesan_tiket), 0) AS total_tiket,
+                       MAX(p.tanggal_keberangkatan) AS perjalanan_terakhir
+                FROM pelanggan pl
+                LEFT JOIN pemesanan p ON p.id_pelanggan = pl.id_pelanggan
+                                      AND p.status_pemesanan = 'aktif'
+                WHERE pl.id_pelanggan = ?
+                GROUP BY pl.id_pelanggan
+                """,
+                (id_pelanggan,),
             ).fetchone()
         )
 
@@ -1106,6 +1449,7 @@ def _buat_rute_internal(
     return dict(row)
 
 
+@_perlu_role("admin")
 def tambah_rute(
     asal: str, tujuan: str, harga: int | str, aktif: bool = True
 ) -> dict[str, Any]:
@@ -1113,6 +1457,7 @@ def tambah_rute(
         return _buat_rute_internal(conn, asal, tujuan, harga, aktif)
 
 
+@_perlu_role("admin")
 def ubah_rute(
     id_rute: int,
     asal: str,
@@ -1156,6 +1501,7 @@ def ubah_rute(
         return dict(row)
 
 
+@_perlu_role("admin")
 def atur_status_rute(id_rute: int, aktif: bool) -> None:
     with koneksi() as conn:
         lama = conn.execute(
@@ -1177,6 +1523,7 @@ def atur_status_rute(id_rute: int, aktif: bool) -> None:
         )
 
 
+@_perlu_role("admin")
 def hapus_rute(id_rute: int) -> None:
     with koneksi() as conn:
         row = conn.execute(
@@ -1306,6 +1653,7 @@ def ambil_jadwal(id_jadwal: int) -> dict[str, Any] | None:
         )
 
 
+@_perlu_role("admin")
 def atur_status_jadwal(id_jadwal: int, aktif: bool) -> dict[str, Any]:
     """Mengaktifkan/menonaktifkan satu jam keberangkatan tanpa mengubah rute lain."""
     with koneksi() as conn:
@@ -1403,11 +1751,13 @@ def _buat_kursi_internal(
     )
 
 
+@_perlu_role("admin")
 def tambah_kursi(nomor: str, aktif: bool = True) -> dict[str, Any]:
     with koneksi() as conn:
         return _buat_kursi_internal(conn, nomor, aktif)
 
 
+@_perlu_role("admin")
 def ubah_kursi(id_kursi: int, nomor: str, aktif: bool) -> dict[str, Any]:
     with koneksi() as conn:
         lama = conn.execute(
@@ -1450,6 +1800,7 @@ def ubah_kursi(id_kursi: int, nomor: str, aktif: bool) -> dict[str, Any]:
         )
 
 
+@_perlu_role("admin")
 def hapus_kursi(id_kursi: int) -> None:
     with koneksi() as conn:
         row = conn.execute(
@@ -1711,9 +2062,25 @@ def buat_pemesanan(
     jam: time | str,
     id_kursi: Sequence[int],
     aktor: str | None = None,
+    id_user: int | None = None,
 ) -> dict[str, Any]:
+    konteks = _KONTEKS_AKTOR.get()
+    if konteks is None or konteks[0] not in ("admin", "pelanggan"):
+        raise KesalahanBisnis("Akses ditolak: hanya Admin atau Pelanggan yang dapat memesan.")
+    if konteks[0] == "pelanggan":
+        _wajib_pelanggan_sesi(id_user)
     with koneksi() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if id_user is not None:
+            pemilik = conn.execute(
+                "SELECT id_pelanggan FROM pengguna WHERE id_user = ? "
+                "AND role = 'pelanggan' AND aktif = 1 AND disetujui = 1",
+                (id_user,),
+            ).fetchone()
+            if not pemilik or pemilik["id_pelanggan"] != id_pelanggan:
+                raise KesalahanBisnis(
+                    "Pelanggan hanya dapat memesan menggunakan profil miliknya."
+                )
         return _buat_pemesanan_internal(
             conn, id_pelanggan, id_rute, tanggal, jam, id_kursi, aktor=aktor
         )
@@ -1755,8 +2122,17 @@ def _ambil_detail_pemesanan(
     return data
 
 
-def ambil_pemesanan(id_pemesanan: int) -> dict[str, Any]:
+def ambil_pemesanan(
+    id_pemesanan: int, id_pelanggan: int | None = None
+) -> dict[str, Any]:
     with koneksi() as conn:
+        if id_pelanggan is not None:
+            owned = conn.execute(
+                "SELECT 1 FROM pemesanan WHERE id_pemesanan = ? AND id_pelanggan = ?",
+                (id_pemesanan, id_pelanggan),
+            ).fetchone()
+            if not owned:
+                raise KesalahanBisnis("Pemesanan tidak ditemukan.")
         return _ambil_detail_pemesanan(conn, id_pemesanan)
 
 
@@ -1767,6 +2143,7 @@ def daftar_pemesanan(
     tanggal_dari: date | str | None = None,
     tanggal_sampai: date | str | None = None,
     batas: int | None = None,
+    id_pelanggan: int | None = None,
 ) -> list[dict[str, Any]]:
     kondisi: list[str] = []
     params: list[Any] = []
@@ -1791,6 +2168,9 @@ def daftar_pemesanan(
     if id_rute is not None:
         kondisi.append("p.id_rute = ?")
         params.append(id_rute)
+    if id_pelanggan is not None:
+        kondisi.append("p.id_pelanggan = ?")
+        params.append(id_pelanggan)
     if status is not None:
         if status not in ("aktif", "batal"):
             raise KesalahanBisnis("Filter status pemesanan tidak valid.")
@@ -1847,9 +2227,22 @@ def daftar_pemesanan(
 
 
 def batalkan_pemesanan(
-    id_pemesanan: int, aktor: str | None = None
+    id_pemesanan: int,
+    alasan: str,
+    aktor: str | None = None,
+    id_user: int | None = None,
 ) -> dict[str, Any]:
+    aktor_sesi = _KONTEKS_AKTOR.get()
+    if aktor_sesi is None or aktor_sesi[0] not in ("admin", "pelanggan"):
+        raise KesalahanBisnis("Akses ditolak: role tidak diizinkan membatalkan pemesanan.")
+    if aktor_sesi[0] == "pelanggan":
+        _wajib_pelanggan_sesi(id_user)
     with koneksi() as conn:
+        alasan = alasan.strip()
+        if len(alasan) < 3:
+            raise KesalahanBisnis("Alasan pembatalan minimal 3 karakter.")
+        if len(alasan) > 500:
+            raise KesalahanBisnis("Alasan pembatalan maksimal 500 karakter.")
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             """
@@ -1868,6 +2261,22 @@ def batalkan_pemesanan(
             raise KesalahanBisnis(
                 "Pemesanan tidak ditemukan."
             )
+        if id_user is not None:
+            pemilik = conn.execute(
+                "SELECT id_pelanggan FROM pengguna WHERE id_user = ? "
+                "AND role = 'pelanggan' AND aktif = 1 AND disetujui = 1",
+                (id_user,),
+            ).fetchone()
+            if not pemilik or pemilik["id_pelanggan"] != row["id_pelanggan"]:
+                raise KesalahanBisnis("Pemesanan ini bukan milik akun Anda.")
+            waktu_berangkat = datetime.strptime(
+                f"{row['tanggal_keberangkatan']} {row['jam_keberangkatan']}",
+                "%Y-%m-%d %H:%M",
+            )
+            if waktu_berangkat <= datetime.now():
+                raise KesalahanBisnis(
+                    "Pemesanan hanya dapat dibatalkan sebelum waktu keberangkatan."
+                )
         if row["status_pemesanan"] == "batal":
             raise KesalahanBisnis("Pemesanan ini sudah dibatalkan sebelumnya.")
         kursi_rows = conn.execute(
@@ -1883,11 +2292,14 @@ def batalkan_pemesanan(
         data["nomor_kursi"] = ", ".join(nomor)
         data["status_pemesanan"] = "batal"
         data["dibatalkan_oleh"] = aktor
+        data["dibatalkan_pada"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        data["alasan_pembatalan"] = alasan
 
         conn.execute(
-            "UPDATE pemesanan SET status_pemesanan = 'batal', dibatalkan_oleh = ? "
+            "UPDATE pemesanan SET status_pemesanan = 'batal', dibatalkan_oleh = ?, "
+            "dibatalkan_pada = ?, alasan_pembatalan = ? "
             "WHERE id_pemesanan = ?",
-            (aktor, id_pemesanan),
+            (aktor, data["dibatalkan_pada"], alasan, id_pemesanan),
         )
         _catat_log(
             conn,
@@ -1899,6 +2311,7 @@ def batalkan_pemesanan(
             f"({row['kode_jadwal'] or '-'}) "
             f"tanggal {row['tanggal_keberangkatan']} pukul {row['jam_keberangkatan']} "
             f"kursi {data['nomor_kursi']}. Kursi dikembalikan ke status tersedia. "
+            f"Alasan pembatalan: {alasan}. "
             "Pengembalian dana dilakukan di luar sistem.",
             aktor=aktor,
         )
@@ -1984,6 +2397,92 @@ def ringkasan_dashboard() -> dict[str, Any]:
             "jadwal_mendatang": jadwal_mendatang,
             "rata_rata_transaksi": rata_rata,
         }
+
+
+def ringkasan_periode(tanggal_dari: date, tanggal_sampai: date) -> dict[str, Any]:
+    """Hitung KPI transaksi aktif untuk rentang tanggal dibuatnya transaksi."""
+    if tanggal_sampai < tanggal_dari:
+        raise KesalahanBisnis("Tanggal awal tidak boleh setelah tanggal akhir.")
+
+    with koneksi() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS jumlah_transaksi,
+                COALESCE(SUM(jumlah_pesan_tiket), 0) AS jumlah_tiket,
+                COALESCE(SUM(total_harga), 0) AS pendapatan
+            FROM pemesanan
+            WHERE status_pemesanan = 'aktif'
+              AND substr(dibuat_pada, 1, 10) BETWEEN ? AND ?
+            """,
+            (tanggal_dari.isoformat(), tanggal_sampai.isoformat()),
+        ).fetchone()
+        rute_rows = conn.execute(
+            """
+            SELECT r.kode_rute,
+                   r.kota_asal || ' - ' || r.kota_tujuan AS rute,
+                   COUNT(p.id_pemesanan) AS jumlah_transaksi,
+                   COALESCE(SUM(p.jumlah_pesan_tiket), 0) AS jumlah_tiket,
+                   COALESCE(SUM(p.total_harga), 0) AS pendapatan
+            FROM pemesanan p
+            JOIN rute r ON r.id_rute = p.id_rute
+            WHERE p.status_pemesanan = 'aktif'
+              AND substr(p.dibuat_pada, 1, 10) BETWEEN ? AND ?
+            GROUP BY r.id_rute
+            ORDER BY jumlah_tiket DESC, pendapatan DESC, r.kode_rute
+            """,
+            (tanggal_dari.isoformat(), tanggal_sampai.isoformat()),
+        ).fetchall()
+
+        jumlah_transaksi = int(row["jumlah_transaksi"] or 0)
+        pendapatan = int(row["pendapatan"] or 0)
+        rata_rata = int(pendapatan / jumlah_transaksi) if jumlah_transaksi else 0
+        return {
+            "jumlah_transaksi": jumlah_transaksi,
+            "jumlah_tiket": int(row["jumlah_tiket"] or 0),
+            "pendapatan": pendapatan,
+            "rata_rata_transaksi": rata_rata,
+            "rute": [dict(item) for item in rute_rows],
+        }
+
+
+def prioritas_keberangkatan(hari: int = 7, limit: int = 5) -> list[dict[str, Any]]:
+    """Daftar jadwal dekat dengan kursi kosong terbanyak untuk tindak lanjut."""
+    hari_ini = date.today().isoformat()
+    tanggal_akhir = (date.today() + timedelta(days=hari)).isoformat()
+    with koneksi() as conn:
+        kapasitas = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM kursi WHERE status_aktif = 1"
+            ).fetchone()[0]
+        )
+        rows = conn.execute(
+            """
+            SELECT p.id_rute, p.tanggal_keberangkatan, p.jam_keberangkatan,
+                   r.kode_rute, r.kota_asal, r.kota_tujuan,
+                   j.kode_jadwal,
+                   SUM(p.jumlah_pesan_tiket) AS tiket_terjual,
+                   COUNT(*) AS jumlah_transaksi
+            FROM pemesanan p
+            JOIN rute r ON r.id_rute = p.id_rute
+            LEFT JOIN jadwal j ON j.id_rute = p.id_rute
+                               AND j.jam_keberangkatan = p.jam_keberangkatan
+            WHERE p.status_pemesanan = 'aktif'
+              AND p.tanggal_keberangkatan BETWEEN ? AND ?
+            GROUP BY p.id_rute, p.tanggal_keberangkatan, p.jam_keberangkatan
+            ORDER BY tiket_terjual ASC, p.tanggal_keberangkatan ASC,
+                     p.jam_keberangkatan ASC
+            LIMIT ?
+            """,
+            (hari_ini, tanggal_akhir, limit),
+        ).fetchall()
+        prioritas = []
+        for row in rows:
+            item = dict(row)
+            item["kapasitas"] = kapasitas
+            item["kursi_kosong"] = max(kapasitas - int(item["tiket_terjual"]), 0)
+            prioritas.append(item)
+        return prioritas
 
 
 def rute_terpopuler(limit: int = 5) -> list[dict[str, Any]]:

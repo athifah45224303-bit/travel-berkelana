@@ -29,6 +29,8 @@ class BasisUji(unittest.TestCase):
             if berkas.exists():
                 berkas.unlink()
         db.init_db(seed=False)
+        self._konteks = db.konteks_otorisasi("admin", None)
+        self._konteks.__enter__()
 
         self.session: dict = {}
         self._st_asli = auth.st
@@ -36,6 +38,7 @@ class BasisUji(unittest.TestCase):
 
     def tearDown(self) -> None:
         auth.st = self._st_asli
+        self._konteks.__exit__(None, None, None)
         if self._env_asli is None:
             os.environ.pop("BERKELANA_DB", None)
         else:
@@ -75,13 +78,33 @@ class UjiHashing(unittest.TestCase):
 
 
 class UjiPengguna(BasisUji):
-    def test_role_awal_adalah_admin_dan_akun_baru_petugas(self) -> None:
-        pertama = auth.daftar_mandiri("athifah", "rahasia123")
-        kedua = auth.daftar_mandiri("diza", "rahasia456")
-        self.assertEqual(pertama["role"], "admin")
-        self.assertTrue(pertama["disetujui"])
-        self.assertEqual(kedua["role"], "petugas")
-        self.assertFalse(kedua["disetujui"])
+    def test_setup_owner_lalu_admin_awal_hanya_sekali(self) -> None:
+        owner = db.buat_owner_awal("owner", auth.hash_password("rahasia123"))
+        with db.konteks_otorisasi("pemilik", owner["id_user"]):
+            admin = auth.buat_admin_awal(
+                owner["id_user"], "admin1", "rahasia456"
+            )
+        self.assertEqual(owner["role"], "pemilik")
+        self.assertEqual(admin["role"], "admin")
+        with db.konteks_otorisasi("pemilik", owner["id_user"]):
+            with self.assertRaises(db.KesalahanBisnis):
+                auth.buat_admin_awal(owner["id_user"], "admin2", "rahasia789")
+
+    def test_setup_owner_menggunakan_secret_dari_environment(self) -> None:
+        env_lama = os.environ.get("BERKELANA_OWNER_SETUP_CODE")
+        os.environ["BERKELANA_OWNER_SETUP_CODE"] = "kode-rahasia-test"
+        try:
+            with self.assertRaises(auth.KesalahanAutentikasi):
+                auth.buat_owner_awal("salah", "owner", "rahasia123")
+            owner = auth.buat_owner_awal(
+                "kode-rahasia-test", "owner", "rahasia123"
+            )
+            self.assertEqual(owner["role"], "pemilik")
+        finally:
+            if env_lama is None:
+                os.environ.pop("BERKELANA_OWNER_SETUP_CODE", None)
+            else:
+                os.environ["BERKELANA_OWNER_SETUP_CODE"] = env_lama
 
     def test_tolak_role_tidak_valid(self) -> None:
         with self.assertRaises(db.KesalahanBisnis):
@@ -89,29 +112,43 @@ class UjiPengguna(BasisUji):
 
     def test_pendaftaran_mandiri_menunggu_persetujuan_admin(self) -> None:
         self.akun("admin1")
-        pending = auth.daftar_mandiri("petugas1", "rahasia456")
-        self.assertEqual(pending["role"], "petugas")
+        pending = auth.daftar_mandiri(
+            "pelanggan1", "rahasia456", "Siti Aminah", "081298765432"
+        )
+        self.assertEqual(pending["role"], "pelanggan")
         self.assertFalse(pending["disetujui"])
         with self.assertRaisesRegex(
             auth.KesalahanAutentikasi, "menunggu persetujuan Admin"
         ):
-            auth.login("petugas1", "rahasia456")
+            auth.login("pelanggan1", "rahasia456")
         self.assertFalse(auth.sudah_login())
 
         disetujui = db.setujui_pengguna(
             pending["id_user"],
             aktor="admin1",
-            role="pemilik",
+            role="pelanggan",
         )
         self.assertTrue(disetujui["disetujui"])
-        self.assertEqual(disetujui["role"], "pemilik")
-        auth.login("petugas1", "rahasia456")
-        self.assertEqual(auth.role_sekarang(), "pemilik")
+        self.assertEqual(disetujui["role"], "pelanggan")
+        self.assertIsNotNone(disetujui["id_pelanggan"])
+        auth.login("pelanggan1", "rahasia456")
+        self.assertEqual(auth.role_sekarang(), "pelanggan")
         log_setuju = next(
             log for log in db.daftar_log(entitas="PENGGUNA")
             if log["aksi"] == "SETUJUI"
         )
         self.assertEqual(log_setuju["aktor"], "admin1")
+
+    def test_satu_profil_pelanggan_tidak_boleh_dipakai_banyak_akun(self) -> None:
+        db.tambah_pelanggan("Andi Pratama", "081234567890")
+        akun = auth.daftar_mandiri(
+            "andi1", "rahasia456", "Andi Pratama", "081234567890"
+        )
+        db.setujui_pengguna(akun["id_user"])
+        with self.assertRaisesRegex(db.KesalahanBisnis, "sudah terhubung"):
+            auth.daftar_mandiri(
+                "andi2", "rahasia789", "Andi Pratama", "081234567890"
+            )
 
     def test_ubah_role_pengguna(self) -> None:
         pengguna = self.akun("athifah")
@@ -122,7 +159,7 @@ class UjiPengguna(BasisUji):
     def test_admin_aktif_terakhir_tidak_bisa_turun_role(self) -> None:
         pengguna = self.akun("athifah")
         with self.assertRaises(db.KesalahanBisnis):
-            db.atur_role_pengguna(pengguna["id_user"], "petugas")
+            db.atur_role_pengguna(pengguna["id_user"], "pemilik")
 
     def test_migrasi_role_supervisor_lama_ke_pemilik(self) -> None:
         self.akun("athifah")
@@ -155,10 +192,18 @@ class UjiPengguna(BasisUji):
                 """,
                 (pemilik["id_user"],),
             )
+            conn.execute(
+                """
+                INSERT INTO pengguna
+                    (username, password_hash, role, aktif, dibuat_pada)
+                VALUES ('petugas_lama', 'hash-lama', 'petugas', 1, '2024-01-01')
+                """
+            )
             conn.execute("DROP TABLE pengguna_baru")
         db.init_db(seed=False)
         self.assertEqual(db.ambil_pengguna(pemilik["id_user"])["role"], "pemilik")
         self.assertTrue(db.ambil_pengguna(pemilik["id_user"])["disetujui"])
+        self.assertEqual(db.cari_pengguna("petugas_lama")["role"], "admin")
 
     def test_buat_akun_hash_password(self) -> None:
         pengguna = self.akun()
@@ -180,20 +225,23 @@ class UjiPengguna(BasisUji):
 
     def test_ganti_password_mengubah_hash(self) -> None:
         pengguna = self.akun()
-        auth.ganti_password(pengguna["id_user"], "rahasia123", "rahasia456")
+        with db.konteks_otorisasi("admin", pengguna["id_user"]):
+            auth.ganti_password(pengguna["id_user"], "rahasia123", "rahasia456")
         tersimpan = db.ambil_pengguna(pengguna["id_user"])
         self.assertTrue(auth.verify_password("rahasia456", tersimpan["password_hash"]))
         self.assertFalse(auth.verify_password("rahasia123", tersimpan["password_hash"]))
 
     def test_ganti_password_menolak_password_lama_salah(self) -> None:
         pengguna = self.akun()
-        with self.assertRaises(auth.KesalahanAutentikasi):
-            auth.ganti_password(pengguna["id_user"], "salahbanget", "rahasia456")
+        with db.konteks_otorisasi("admin", pengguna["id_user"]):
+            with self.assertRaises(auth.KesalahanAutentikasi):
+                auth.ganti_password(pengguna["id_user"], "salahbanget", "rahasia456")
 
     def test_ganti_password_menolak_password_baru_sama_lama(self) -> None:
         pengguna = self.akun()
-        with self.assertRaises(auth.KesalahanAutentikasi):
-            auth.ganti_password(pengguna["id_user"], "rahasia123", "rahasia123")
+        with db.konteks_otorisasi("admin", pengguna["id_user"]):
+            with self.assertRaises(auth.KesalahanAutentikasi):
+                auth.ganti_password(pengguna["id_user"], "rahasia123", "rahasia123")
 
     def test_akun_terakhir_tidak_bisa_dinonaktifkan(self) -> None:
         pengguna = self.akun()
@@ -207,7 +255,9 @@ class UjiPengguna(BasisUji):
 
     def test_admin_terakhir_tidak_bisa_dihapus_jika_akun_pending_ada(self) -> None:
         admin = self.akun()
-        auth.daftar_mandiri("petugas1", "rahasia456")
+        auth.daftar_mandiri(
+            "pelanggan1", "rahasia456", "Siti Aminah", "081298765432"
+        )
         with self.assertRaisesRegex(db.KesalahanBisnis, "Admin terakhir"):
             db.hapus_pengguna(admin["id_user"])
 
@@ -238,8 +288,17 @@ class UjiSesi(BasisUji):
         self.akun()
         self.session[auth.KUNCI_ROLE] = "pemilik"
         self.assertTrue(auth.boleh_akses("Dashboard"))
-        self.assertTrue(auth.boleh_akses("Riwayat Pemesanan"))
+        self.assertTrue(auth.boleh_akses("Log Aktivitas"))
+        self.assertFalse(auth.boleh_akses("Riwayat Pemesanan"))
         self.assertFalse(auth.boleh_akses("Pemesanan Tiket"))
+        self.assertFalse(auth.boleh_akses("Kelola Pengguna"))
+
+    def test_hak_akses_pelanggan_hanya_pemesanan_dan_riwayat(self) -> None:
+        self.session[auth.KUNCI_ROLE] = "pelanggan"
+        self.assertTrue(auth.boleh_akses("Pemesanan Tiket"))
+        self.assertTrue(auth.boleh_akses("Riwayat Pemesanan"))
+        self.assertFalse(auth.boleh_akses("Dashboard"))
+        self.assertFalse(auth.boleh_akses("Log Aktivitas"))
         self.assertFalse(auth.boleh_akses("Kelola Pengguna"))
 
     def test_login_berhasil_membuka_sesi(self) -> None:

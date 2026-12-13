@@ -5,11 +5,10 @@ membantu petugas loket mencatat pelanggan, mengelola rute dan kursi, membuat
 pemesanan tiket, memeriksa ketersediaan kursi, mencetak nota, serta mencari dan
 membatalkan transaksi.
 
-Aplikasi memakai **login username + password**. Admin pertama mendaftar langsung;
-pendaftar berikutnya mendapat akun Petugas yang harus disetujui Admin sebelum
-bisa login. Aplikasi berjalan lokal di komputer (SQLite tidak memerlukan server
-database terpisah). Password disimpan
-sebagai hash **bcrypt** (cost factor 12), bukan teks biasa.
+Aplikasi memakai **login username + password** dengan role Admin, Owner, dan
+Pelanggan. Pada database baru, Owner pertama dibuat memakai kode rahasia dari
+konfigurasi; Owner kemudian membuat Admin pertama. Pendaftaran Pelanggan harus
+disetujui Admin sebelum akun dapat login.
 
 ---
 
@@ -17,29 +16,29 @@ sebagai hash **bcrypt** (cost factor 12), bukan teks biasa.
 
 | Menu | Fitur |
 |---|---|
-| **Dashboard** | Ringkasan pelanggan, rute aktif, pemesanan, tiket, pendapatan, keberangkatan terdekat, rute populer, jadwal terpadat, dan grafik pendapatan. |
+| **Dashboard** | Dashboard operasional Admin dan ringkasan agregat Owner dengan KPI periode, pembanding periode setara, serta unduhan CSV. |
 | **Pelanggan** | Tambah, cari, lihat detail, ubah, dan hapus pelanggan. Mencegah nama + nomor telepon ganda. |
 | **Rute & Tarif** | Tambah, cari, ubah rute/tarif/status, lihat tiga kode jadwal per rute, nonaktifkan jadwal tertentu (misalnya hanya pukul 07:00), dan hapus rute yang belum terpakai. Rute terpakai hanya boleh dinonaktifkan. |
 | **Data Kursi** | Denah kursi, tambah, cari, ubah nomor/status, dan hapus kursi yang belum terpakai. |
-| **Pemesanan Tiket** | Tambah pelanggan cepat, pilih pelanggan/rute/tanggal/kode jadwal, denah kursi real-time, pilih beberapa kursi, hitung total otomatis, simpan transaksi, dan unduh nota. |
-| **Riwayat Pemesanan** | Pencarian multi-kriteria, filter rute/status/rentang tanggal, unduh CSV, detail transaksi, nota, serta pembatalan yang tetap tercatat di riwayat. |
-| **Log Aktivitas** | Jejak audit otomatis untuk penambahan, perubahan, penghapusan, pembatalan data, dan aktivitas login. Bisa difilter dan diunduh CSV. |
-| **Kelola Pengguna** | Tambah akun dengan role Admin, Petugas Loket, atau Pemilik; setujui pendaftaran mandiri; nonaktifkan/aktifkan akses; ubah role, password, atau hapus akun. |
-| **Masuk & Daftar** | Admin pertama mendaftar langsung. Pendaftaran mandiri selanjutnya membuat akun Petugas yang menunggu persetujuan Admin. Password di-hash bcrypt. |
+| **Pemesanan Tiket** | Pelanggan memesan untuk profilnya sendiri; Admin juga dapat membuat pemesanan atas nama pelanggan. Denah kursi real-time, harga otomatis, dan nota unduhan. |
+| **Riwayat Pemesanan** | Admin melihat seluruh transaksi; Pelanggan hanya melihat transaksi miliknya. CSV, detail transaksi, nota, dan pembatalan sebelum keberangkatan untuk Pelanggan. |
+| **Log Aktivitas** | Jejak audit otomatis untuk perubahan data, transaksi, dan aktivitas login. Admin dan Owner dapat membaca serta mengunduh CSV. |
+| **Kelola Pengguna** | Admin mengelola akun dan persetujuan. Owner hanya membuat Admin pertama, satu kali. |
+| **Masuk & Daftar** | Setup Owner menggunakan secret konfigurasi. Pelanggan dapat mendaftar mandiri dan menunggu persetujuan Admin. |
 | **Kreator** | Identitas tim penyusun: institusi, jurusan, program studi, kelas, dan empat anggota kelompok. Bisa diunduh sebagai teks. |
 
 ### Hak akses
 
-- **Admin** mengelola akun, role, data pelanggan/rute/kursi, transaksi, dan log.
-- **Petugas Loket** mengelola pelanggan dan transaksi harian, termasuk pembatalan.
-- **Pemilik** melihat dashboard, riwayat, dan log tanpa mengubah data atau transaksi.
-- Pendaftar mandiri selain Admin pertama mendapat role Petugas dan harus disetujui
-  Admin; Admin dapat mengubah role sebelum menyetujui akun.
+- **Admin** mengelola data operasional, akun, persetujuan, transaksi, dan log.
+- **Owner** melihat dashboard ringkasan, mengunduh CSV ringkasan, serta membaca/
+  mengunduh log. Owner tidak melihat riwayat transaksi terperinci.
+- **Pelanggan** mendaftar mandiri, lalu login setelah disetujui Admin; Pelanggan
+  hanya dapat memesan dan melihat transaksi/notanya sendiri.
+- Pelanggan hanya dapat membatalkan pemesanannya sebelum waktu keberangkatan.
 
 ### Yang sengaja tidak dibuat (sesuai ruang lingkup)
 
 - Pembagian organisasi/instansi berlapis
-- Pemesanan mandiri oleh pelanggan
 - Pembayaran digital/integrasi bank
 - Refund otomatis (pengembalian dana di luar sistem)
 - Pengiriman tiket via WhatsApp/email
@@ -80,27 +79,32 @@ Browser akan terbuka otomatis pada alamat `http://localhost:8501`.
 > Jika PowerShell menolak aktivasi virtual environment, jalankan
 > `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` lalu ulangi aktivasi.
 
-### 5. Daftar atau masuk
+### 5. Konfigurasi secret Owner dan masuk
 
-Halaman awal menyediakan tab **Masuk** dan **Daftar**:
+Untuk deployment publik, atur secret yang kuat di konfigurasi deployment
+sebelum menjalankan aplikasi. Jangan simpan secret di source control.
 
-- **📝 Daftar** — jika belum ada akun, pendaftar pertama menjadi Admin dan langsung
-  masuk. Selanjutnya pendaftaran membuat akun Petugas yang menunggu persetujuan.
-- **🔑 Masuk** — login dengan username + password setelah akun disetujui Admin.
+- Environment variable: `BERKELANA_OWNER_SETUP_CODE`
+- Atau Streamlit secrets: `owner_setup_code = "kode-rahasia-kuat"` pada
+  `.streamlit/secrets.toml` (file ini diabaikan Git).
+
+Pada database yang belum memiliki akun, gunakan kode tersebut untuk membuat
+Owner pertama. Setelah login, Owner membuat Admin pertama melalui menu
+**Kelola Pengguna**. Pendaftaran Pelanggan selanjutnya hanya bisa login setelah
+Admin menyetujuinya.
 
 Password minimal 8 karakter dan disimpan sebagai hash bcrypt, tidak pernah
-dalam bentuk teks biasa. Admin membuat akun langsung dengan role tertentu atau
-menyetujui pendaftaran mandiri melalui menu **Kelola Pengguna**.
-
-Pendaftaran mandiri tidak dapat memilih role Admin atau Pemilik. Sampai
-disetujui, akun baru tidak dapat login atau mengakses data aplikasi.
+dalam bentuk teks biasa. Admin menyetujui akun Pelanggan melalui menu
+**Kelola Pengguna**.
 
 ### Data contoh
 
 Saat aplikasi pertama kali dijalankan, file `berkelana.db` dibuat otomatis
-beserta **data contoh** (6 pelanggan, 5 rute, 15 jadwal, 8 kursi K1–K8, dan 14
-transaksi dengan tanggal relatif terhadap hari ini). Data contoh hanya dibuat
-sekali saat database baru dibuat.
+beserta **data simulasi** (6 pelanggan fiktif, 5 rute, 15 jadwal, 8 kursi K1–K8,
+dan 14 transaksi yang tersebar pada 3 bulan, termasuk 2 transaksi batal dengan
+alasan). Jika database SQLite sudah dibuat tetapi masih kosong dan belum memiliki
+akun, data simulasi juga akan diinisialisasi. Data tidak dibuat ulang jika sudah
+ada akun atau data pelanggan.
 
 Kelima rute berangkat dari Semarang dengan tarif dan kode bisnis berikut:
 
@@ -160,12 +164,12 @@ Cakupan pengujian:
 - Verifikasi password benar/salah dan penolakan hash rusak
 - Password terlalu pendek (< 8 karakter) dan melebihi 72 byte ditolak
 - Username ganda (tidak peka huruf besar/kecil) dan username berpola terlarang ditolak
-- Pendaftar mandiri tidak dapat login sebelum Admin menyetujui dan memilih role
+- Pendaftar Pelanggan tidak dapat login sebelum Admin menyetujuinya
 - Login berhasil, login gagal, akun nonaktif ditolak, logout menutup sesi
 - Ganti password: password lama salah dan password baru sama dengan lama ditolak
 - Akun terakhir tidak dapat dinonaktifkan maupun dihapus
 - Waktu login terakhir tercatat pada tabel `pengguna`
-- Role lama dimigrasikan ke Pemilik dan izin sesi diperbarui
+- Role Petugas lama dimigrasikan ke Admin, Supervisor lama ke Owner
 
 ---
 
@@ -217,9 +221,10 @@ Pemisahan antarmuka (`tampilan/`, `components.py`) dan pengelolaan database
 | `id_user` | Primary key teknis |
 | `username` | Unik, tidak peka huruf besar/kecil, pola 3–30 karakter |
 | `password_hash` | Hash bcrypt (salt + cost factor 12), bukan password asli |
-| `role` | `admin`, `petugas`, atau `pemilik` |
+| `role` | `admin`, `pemilik`, atau `pelanggan` |
 | `aktif` | `1` aktif / `0` nonaktif |
 | `disetujui` | `1` akun dapat login (jika aktif); `0` menunggu persetujuan Admin |
+| `id_pelanggan` | Profil Pelanggan yang tertaut ke akun setelah disetujui |
 | `dibuat_pada` | Waktu akun dibuat |
 | `login_terakhir` | Waktu login sukses terakhir |
 
@@ -289,7 +294,9 @@ rute dinonaktifkan lalu diaktifkan kembali.
 | `harga_saat_pemesanan` | Snapshot tarif saat transaksi |
 | `total_harga` | `jumlah_pesan_tiket × harga_saat_pemesanan` |
 | `status_pemesanan` | `aktif` atau `batal`; transaksi batal tetap tersimpan |
-| `dibuat_oleh`, `dibatalkan_oleh` | Username petugas pembuat dan pembatal, bila ada |
+| `dibuat_oleh`, `dibatalkan_oleh` | Username pengguna pembuat dan pembatal, bila ada |
+| `dibatalkan_pada` | Waktu pembatalan dalam format lokal |
+| `alasan_pembatalan` | Alasan pembatalan wajib, minimal 3 karakter |
 | `dibuat_pada` | Waktu transaksi dibuat |
 
 ### `detail_pemesanan`
@@ -326,13 +333,13 @@ tetap ada, tetapi kursi kembali tersedia.
 | **B07** Minimal satu kursi | Pemesanan tanpa kursi atau dengan kursi duplikat ditolak. |
 | **B08** Kursi tidak boleh sama | Dicek per rute + tanggal + jam, diperkuat trigger database. |
 | **B09** Harga saat pemesanan | Harga disimpan di `harga_saat_pemesanan` dan `total_harga`. |
-| **B10** Pembatalan | Status transaksi menjadi batal dan tetap ada di riwayat; kursi kembali tersedia, refund di luar sistem. |
+| **B10** Pembatalan | Status menjadi batal; pelaku, waktu, dan alasan wajib tersimpan; transaksi tetap ada di riwayat; kursi kembali tersedia, refund di luar sistem. |
 
 ---
 
 ## 🧭 Alur Pemakaian Singkat
 
-1. Masuk dengan akun yang sudah dibuat (buat akun pertama saat aplikasi dibuka).
+1. Masuk dengan akun yang sudah dibuat melalui setup Owner.
 2. Buka menu **Pelanggan** → tambahkan pelanggan.
 3. Buka menu **Rute & Tarif** → pastikan rute aktif dan tarif benar.
 4. Buka menu **Data Kursi** → atur kursi yang dijual.
@@ -345,7 +352,7 @@ tetap ada, tetapi kursi kembali tersedia.
 6. Buka menu **Riwayat Pemesanan** untuk mencari transaksi, membuka nota,
    atau membatalkan pemesanan.
 7. Pantau operasional pada menu **Dashboard** dan **Log Aktivitas**.
-8. Kelola akses petugas pada menu **Kelola Pengguna**, lalu keluar lewat tombol
+8. Kelola akses pengguna pada menu **Kelola Pengguna**, lalu keluar lewat tombol
    **Keluar** di sidebar.
 
 ---
@@ -359,15 +366,15 @@ tetap ada, tetapi kursi kembali tersedia.
 | Data contoh tidak muncul | Database sudah ada. Hapus `berkelana.db*` lalu jalankan ulang. |
 | `streamlit` tidak dikenali | Aktifkan virtual environment atau gunakan `python -m streamlit run app.py`. |
 | Tampilan CSS tidak berubah | Lakukan hard refresh browser (`Ctrl+F5`). |
-| Lupa password | Akun terakhir tidak dapat dihapus/dinonaktifkan. Hapus baris pada tabel `pengguna` di `berkelana.db` (hapus semua baris bila perlu), lalu jalankan ulang untuk membuat akun baru. |
+| Lupa password | Hubungi Admin/pengelola sistem untuk pemulihan akun. Jangan menghapus tabel pengguna secara langsung. |
 
 ---
 
 ## 🔐 Catatan
 
 - Autentikasi memakai username + password dengan hash bcrypt (cost factor 12,
-  salt acak per password). Hak akses dibedakan menjadi Admin, Petugas Loket,
-  dan Pemilik. Log transaksi mencatat username pembuat dan pembatal.
+  salt acak per password). Hak akses dibedakan menjadi Admin, Owner, dan
+  Pelanggan. Log transaksi mencatat username pembuat dan pembatal.
 - Sesi login disimpan di `st.session_state`; menutup tab/browser mengakhiri sesi.
 - Semua data tersimpan di `berkelana.db` pada folder proyek.
 - Pembayaran, refund, dan pengiriman tiket dilakukan di luar sistem.

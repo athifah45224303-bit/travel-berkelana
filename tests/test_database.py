@@ -27,10 +27,15 @@ class BasisUji(unittest.TestCase):
             if berkas.exists():
                 berkas.unlink()
         db.init_db(seed=False)
+        self._konteks = db.konteks_otorisasi("admin", 1)
+        self._konteks.__enter__()
         self.pelanggan = db.tambah_pelanggan("Andi Pratama", "081234567890")
         self.pelanggan2 = db.tambah_pelanggan("Siti Aminah", "081298765432")
         self.rute = db.tambah_rute("Semarang", "Solo", 75_000, True)
         self.rute_nonaktif = db.tambah_rute("Semarang", "Magelang", 85_000, False)
+
+    def tearDown(self) -> None:
+        self._konteks.__exit__(None, None, None)
 
     def kursi(self, nomor: str) -> int:
         return next(k["id_kursi"] for k in db.daftar_kursi() if k["nomor_kursi"] == nomor)
@@ -43,6 +48,20 @@ class BasisUji(unittest.TestCase):
 
 
 class UjiPelanggan(BasisUji):
+    def test_owner_ditolak_menambah_pelanggan_di_lapisan_database(self) -> None:
+        jumlah_sebelum = len(db.daftar_pelanggan())
+        with db.konteks_otorisasi("pemilik", 99):
+            with self.assertRaisesRegex(db.KesalahanBisnis, "Akses ditolak"):
+                db.tambah_pelanggan("Tidak Boleh", "081200000099")
+        self.assertEqual(len(db.daftar_pelanggan()), jumlah_sebelum)
+
+    def test_pelanggan_ditolak_mengubah_data_master_di_backend(self) -> None:
+        jumlah_sebelum = len(db.daftar_rute())
+        with db.konteks_otorisasi("pelanggan", 21):
+            with self.assertRaisesRegex(db.KesalahanBisnis, "Akses ditolak"):
+                db.tambah_rute("Semarang", "Demak", 50_000)
+        self.assertEqual(len(db.daftar_rute()), jumlah_sebelum)
+
     def test_tolak_nama_dan_telepon_ganda(self) -> None:
         with self.assertRaises(db.KesalahanBisnis):
             db.tambah_pelanggan("ANDI PRATAMA", "081234567890")
@@ -245,10 +264,73 @@ class UjiKursi(BasisUji):
 
 
 class UjiPemesanan(BasisUji):
+    def test_ringkasan_periode_hanya_menghitung_transaksi_aktif(self) -> None:
+        tanggal, jam = self.jadwal()
+        aktif = db.buat_pemesanan(
+            self.pelanggan["id_pelanggan"],
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K1")],
+        )
+        db.buat_pemesanan(
+            self.pelanggan2["id_pelanggan"],
+            self.rute["id_rute"],
+            tanggal + timedelta(days=1),
+            time(12, 0),
+            [self.kursi("K2")],
+        )
+        db.batalkan_pemesanan(
+            aktif["id_pemesanan"], alasan="Berubah menjadi perjalanan lain"
+        )
+
+        hari_ini = date.today()
+        ringkasan = db.ringkasan_periode(hari_ini, hari_ini)
+        self.assertEqual(ringkasan["jumlah_transaksi"], 1)
+        self.assertEqual(ringkasan["jumlah_tiket"], 1)
+        self.assertEqual(ringkasan["pendapatan"], 75_000)
+
+        besok = hari_ini + timedelta(days=1)
+        besok_ringkasan = db.ringkasan_periode(besok, besok)
+        self.assertEqual(besok_ringkasan["jumlah_transaksi"], 0)
+        self.assertEqual(besok_ringkasan["jumlah_tiket"], 0)
+        self.assertEqual(besok_ringkasan["pendapatan"], 0)
+        self.assertEqual(
+            sum(row["jumlah_transaksi"] for row in ringkasan["rute"]),
+            ringkasan["jumlah_transaksi"],
+        )
+        self.assertEqual(
+            sum(row["jumlah_tiket"] for row in ringkasan["rute"]),
+            ringkasan["jumlah_tiket"],
+        )
+
+    def test_owner_ditolak_membatalkan_transaksi_di_backend(self) -> None:
+        tanggal, jam = self.jadwal()
+        detail = db.buat_pemesanan(
+            self.pelanggan["id_pelanggan"],
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K1")],
+        )
+        with db.konteks_otorisasi("pemilik", 99):
+            with self.assertRaisesRegex(db.KesalahanBisnis, "Akses ditolak"):
+                db.batalkan_pemesanan(
+                    detail["id_pemesanan"], alasan="Permintaan pembatalan"
+                )
+        tetap = db.ambil_pemesanan(detail["id_pemesanan"])
+        self.assertEqual(tetap["status_pemesanan"], "aktif")
+
+    def test_ringkasan_periode_menolak_rentang_terbalik(self) -> None:
+        with self.assertRaisesRegex(db.KesalahanBisnis, "Tanggal awal"):
+            db.ringkasan_periode(date.today(), date.today() - timedelta(days=1))
+
     def test_migrasi_database_lama_menambah_status_dan_aktor(self) -> None:
         with db.koneksi() as conn:
             conn.execute("DROP TRIGGER trg_cegah_kursi_ganda")
             conn.execute("ALTER TABLE pemesanan DROP COLUMN dibatalkan_oleh")
+            conn.execute("ALTER TABLE pemesanan DROP COLUMN dibatalkan_pada")
+            conn.execute("ALTER TABLE pemesanan DROP COLUMN alasan_pembatalan")
             conn.execute("ALTER TABLE pemesanan DROP COLUMN dibuat_oleh")
             conn.execute("ALTER TABLE pemesanan DROP COLUMN status_pemesanan")
             conn.execute("ALTER TABLE log_aktivitas DROP COLUMN aktor")
@@ -264,7 +346,13 @@ class UjiPemesanan(BasisUji):
                 for row in conn.execute("PRAGMA table_info(log_aktivitas)").fetchall()
             }
         self.assertTrue(
-            {"status_pemesanan", "dibuat_oleh", "dibatalkan_oleh"}.issubset(kolom)
+            {
+                "status_pemesanan",
+                "dibuat_oleh",
+                "dibatalkan_oleh",
+                "dibatalkan_pada",
+                "alasan_pembatalan",
+            }.issubset(kolom)
         )
         self.assertIn("aktor", kolom_log)
 
@@ -387,14 +475,18 @@ class UjiPemesanan(BasisUji):
             aktor="petugas_a",
         )
         dibatalkan = db.batalkan_pemesanan(
-            detail["id_pemesanan"], aktor="admin_a"
+            detail["id_pemesanan"], alasan="Perubahan jadwal pelanggan", aktor="admin_a"
         )
         riwayat = db.daftar_pemesanan()
         self.assertEqual(len(riwayat), 1)
         self.assertEqual(riwayat[0]["status_pemesanan"], "batal")
         self.assertEqual(riwayat[0]["dibuat_oleh"], "petugas_a")
         self.assertEqual(riwayat[0]["dibatalkan_oleh"], "admin_a")
+        self.assertEqual(riwayat[0]["alasan_pembatalan"], "Perubahan jadwal pelanggan")
+        self.assertIsNotNone(riwayat[0]["dibatalkan_pada"])
         self.assertEqual(dibatalkan["status_pemesanan"], "batal")
+        self.assertEqual(dibatalkan["alasan_pembatalan"], "Perubahan jadwal pelanggan")
+        self.assertIsNotNone(dibatalkan["dibatalkan_pada"])
         ringkasan = db.ringkasan_dashboard()
         self.assertEqual(ringkasan["total_pemesanan"], 0)
         self.assertEqual(ringkasan["total_pendapatan"], 0)
@@ -409,7 +501,21 @@ class UjiPemesanan(BasisUji):
         )
         self.assertEqual(log_batal["aktor"], "admin_a")
         with self.assertRaises(db.KesalahanBisnis):
-            db.batalkan_pemesanan(detail["id_pemesanan"])
+            db.batalkan_pemesanan(detail["id_pemesanan"], alasan="Pembatalan kedua")
+
+    def test_alasan_pembatalan_wajib_dan_batas_panjang(self) -> None:
+        tanggal, jam = self.jadwal()
+        detail = db.buat_pemesanan(
+            self.pelanggan["id_pelanggan"],
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K1")],
+        )
+        with self.assertRaisesRegex(db.KesalahanBisnis, "minimal 3"):
+            db.batalkan_pemesanan(detail["id_pemesanan"], alasan="  ")
+        with self.assertRaisesRegex(db.KesalahanBisnis, "maksimal 500"):
+            db.batalkan_pemesanan(detail["id_pemesanan"], alasan="x" * 501)
 
     def test_kode_pemesanan_tidak_digunakan_ulang_setelah_batal(self) -> None:
         tanggal, jam = self.jadwal()
@@ -420,7 +526,9 @@ class UjiPemesanan(BasisUji):
             jam,
             [self.kursi("K1")],
         )
-        db.batalkan_pemesanan(pertama["id_pemesanan"])
+        db.batalkan_pemesanan(
+            pertama["id_pemesanan"], alasan="Mengubah jadwal perjalanan"
+        )
         kedua = db.buat_pemesanan(
             self.pelanggan2["id_pelanggan"],
             self.rute["id_rute"],
@@ -465,6 +573,90 @@ class UjiPemesanan(BasisUji):
         self.assertEqual(len(db.daftar_pemesanan()), 1)
 
 
+class UjiBatasAkunPelanggan(BasisUji):
+    def setUp(self) -> None:
+        super().setUp()
+        akun = db.daftar_pelanggan_mandiri(
+            "citra", "hash-password", "Citra Dewi", "081234567899"
+        )
+        self.akun = db.setujui_pengguna(akun["id_user"])
+        self.id_pelanggan_akun = self.akun["id_pelanggan"]
+
+    def test_pelanggan_hanya_dapat_memesan_menggunakan_profilnya(self) -> None:
+        tanggal, jam = self.jadwal()
+        with self.assertRaises(db.KesalahanBisnis):
+            db.buat_pemesanan(
+                self.pelanggan["id_pelanggan"],
+                self.rute["id_rute"],
+                tanggal,
+                jam,
+                [self.kursi("K1")],
+                id_user=self.akun["id_user"],
+            )
+
+        pesanan = db.buat_pemesanan(
+            self.id_pelanggan_akun,
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K1")],
+            id_user=self.akun["id_user"],
+        )
+        self.assertEqual(pesanan["id_pelanggan"], self.id_pelanggan_akun)
+
+    def test_pelanggan_hanya_melihat_detail_transaksinya(self) -> None:
+        tanggal, jam = self.jadwal()
+        milik_akun = db.buat_pemesanan(
+            self.id_pelanggan_akun,
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K1")],
+        )
+        milik_lain = db.buat_pemesanan(
+            self.pelanggan["id_pelanggan"],
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K2")],
+        )
+        hasil = db.daftar_pemesanan(id_pelanggan=self.id_pelanggan_akun)
+        self.assertEqual([x["id_pemesanan"] for x in hasil], [milik_akun["id_pemesanan"]])
+        with self.assertRaises(db.KesalahanBisnis):
+            db.ambil_pemesanan(
+                milik_lain["id_pemesanan"], id_pelanggan=self.id_pelanggan_akun
+            )
+
+    def test_pelanggan_hanya_dapat_membatalkan_pesanan_sendiri(self) -> None:
+        tanggal, jam = self.jadwal()
+        milik_akun = db.buat_pemesanan(
+            self.id_pelanggan_akun,
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K1")],
+        )
+        milik_lain = db.buat_pemesanan(
+            self.pelanggan["id_pelanggan"],
+            self.rute["id_rute"],
+            tanggal,
+            jam,
+            [self.kursi("K2")],
+        )
+        with self.assertRaisesRegex(db.KesalahanBisnis, "bukan milik akun"):
+            db.batalkan_pemesanan(
+                milik_lain["id_pemesanan"],
+                alasan="Berencana ulang",
+                id_user=self.akun["id_user"],
+            )
+        dibatalkan = db.batalkan_pemesanan(
+            milik_akun["id_pemesanan"],
+            alasan="Berencana ulang",
+            id_user=self.akun["id_user"],
+        )
+        self.assertEqual(dibatalkan["status_pemesanan"], "batal")
+
+
 class UjiDataContoh(unittest.TestCase):
     def test_inisialisasi_data_contoh(self) -> None:
         path = Path(os.environ["BERKELANA_DB"])
@@ -478,8 +670,29 @@ class UjiDataContoh(unittest.TestCase):
         self.assertEqual(ringkasan["total_rute"], 5)
         self.assertEqual(ringkasan["total_jadwal"], 15)
         self.assertEqual(ringkasan["total_kursi"], 8)
-        self.assertEqual(ringkasan["total_pemesanan"], 14)
+        self.assertEqual(ringkasan["total_pemesanan"], 12)
         self.assertGreater(ringkasan["total_pendapatan"], 0)
+        transaksi = db.daftar_pemesanan()
+        self.assertEqual(len(transaksi), 14)
+        self.assertEqual(
+            sum(row["status_pemesanan"] == "batal" for row in transaksi), 2
+        )
+        with db.koneksi() as conn:
+            jumlah_periode = conn.execute(
+                "SELECT COUNT(DISTINCT substr(dibuat_pada, 1, 7)) FROM pemesanan"
+            ).fetchone()[0]
+        self.assertEqual(jumlah_periode, 3)
+
+    def test_seed_simulasi_mengisi_database_sqlite_yang_sudah_ada_tapi_kosong(self) -> None:
+        path = Path(os.environ["BERKELANA_DB"])
+        for suffix in ("", "-wal", "-shm"):
+            berkas = Path(str(path) + suffix)
+            if berkas.exists():
+                berkas.unlink()
+        db.init_db(seed=False)
+        db.init_db(seed=True)
+        self.assertEqual(len(db.daftar_pelanggan()), 6)
+        self.assertEqual(len(db.daftar_pemesanan()), 14)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ def _tabel_pengguna(data: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(
         {
             "Username": df["username"],
-            "Role": df["role"].str.capitalize(),
+            "Role": df["role"].map(auth.LABEL_ROLE),
             "Status": [
                 "Menunggu persetujuan"
                 if not disetujui
@@ -42,11 +42,10 @@ def _form_tambah() -> None:
         )
         role = st.selectbox(
             "Role *",
-            options=["petugas", "pemilik", "admin"],
+            options=["admin", "pemilik"],
             format_func=lambda nilai: {
                 "admin": "Admin",
-                "petugas": "Petugas Loket",
-                "pemilik": "Pemilik",
+                "pemilik": "Owner",
             }[nilai],
         )
         password = st.text_input(
@@ -97,6 +96,41 @@ def _form_ganti_password(pengguna: dict) -> None:
 
 
 def render() -> None:
+    if auth.role_sekarang() == "pemilik":
+        if db.ada_admin():
+            st.info("Akun Admin pertama sudah dibuat. Pengelolaan akun hanya tersedia untuk Admin.")
+            return
+        ui.page_header(
+            "Setup Admin",
+            "Buat satu akun Admin untuk mengelola operasional dan persetujuan Pelanggan.",
+        )
+        with st.form("form_admin_pertama", clear_on_submit=True):
+            username = st.text_input("Username Admin *")
+            password = st.text_input("Password *", type="password")
+            konfirmasi = st.text_input("Ulangi password *", type="password")
+            buat = st.form_submit_button("Buat Admin pertama", type="primary")
+        if not buat:
+            return
+        if password != konfirmasi:
+            st.error("Konfirmasi password tidak sama dengan password.")
+            return
+        try:
+            admin = auth.buat_admin_awal(
+                int(st.session_state[auth.KUNCI_ID]), username, password
+            )
+        except (db.KesalahanBisnis, auth.KesalahanAutentikasi) as exc:
+            st.error(str(exc))
+            return
+        ui.set_flash(
+            "success",
+            f"Akun Admin {admin['username']} berhasil dibuat. Pengelolaan pengguna selanjutnya dilakukan Admin.",
+        )
+        st.rerun()
+        return
+    if auth.role_sekarang() != "admin":
+        st.error("Hanya Admin yang dapat mengelola akun setelah setup awal.")
+        return
+
     ui.page_header(
         "Kelola Pengguna",
         "Kelola akun, setujui pendaftaran mandiri, atur role, dan akses pengguna.",
@@ -174,6 +208,11 @@ def render() -> None:
             )
             if not pilih["disetujui"]:
                 st.warning("Akun ini menunggu persetujuan Admin.")
+                if pilih["nama_pendaftaran"] and pilih["telepon_pendaftaran"]:
+                    st.caption(
+                        f"Nama Pelanggan: {ui.esc(pilih['nama_pendaftaran'])} · "
+                        f"Telepon: {ui.esc(pilih['telepon_pendaftaran'])}"
+                    )
             else:
                 st.markdown(
                     f"<div style='margin-top:.6rem'>"
@@ -220,18 +259,28 @@ def render() -> None:
             st.markdown("##### Role pengguna")
             role_label = {
                 "admin": "Admin",
-                "petugas": "Petugas Loket",
-                "pemilik": "Pemilik",
+                "pemilik": "Owner",
+                "pelanggan": "Pelanggan",
             }[pilih["role"]]
             st.caption(f"Role saat ini: **{role_label}**")
+            if not pilih["disetujui"]:
+                opsi_role = (
+                    ["pelanggan"]
+                    if pilih["nama_pendaftaran"]
+                    else ["admin", "pemilik"]
+                )
+            else:
+                opsi_role = ["admin", "pemilik", "pelanggan"]
             role_baru = st.selectbox(
                 "Ubah role",
-                options=["admin", "petugas", "pemilik"],
-                index=["admin", "petugas", "pemilik"].index(pilih["role"]),
+                options=opsi_role,
+                index=opsi_role.index(
+                    pilih["role"] if pilih["role"] in opsi_role else opsi_role[0]
+                ),
                 format_func=lambda nilai: {
                     "admin": "Admin",
-                    "petugas": "Petugas Loket",
-                    "pemilik": "Pemilik",
+                    "pemilik": "Owner",
+                    "pelanggan": "Pelanggan",
                 }[nilai],
                 key=f"ubah_role_pengguna_{pilih['id_user']}",
             )

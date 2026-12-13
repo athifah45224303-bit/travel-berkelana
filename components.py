@@ -47,9 +47,18 @@ CSS = """
 h1, h2, h3, h4 {
     color: var(--bk-ink);
     letter-spacing: -0.02em;
+    line-height: 1.5;
+    overflow: visible;
 }
 p, label, .stMarkdown {
     color: #334155;
+}
+div[data-testid="stMarkdownContainer"] p,
+div[data-testid="stMarkdownContainer"] li,
+div[data-testid="stWidgetLabel"] p,
+div[data-testid="stCaptionContainer"] {
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
 [data-testid="stSidebar"] {
     background: linear-gradient(180deg, #052747 0%, #07366c 52%, #0a4a8f 100%);
@@ -195,18 +204,25 @@ section[data-testid="stSidebar"] label[data-testid="stRadioOption"] p {
 .bk-page-head {
     border-left: 4px solid var(--bk-brand);
     padding-left: 1.05rem;
+    padding-top: 0.65rem;
+    padding-bottom: 0.3rem;
     margin: 0 0 1.15rem 0;
+    overflow: visible;
 }
 .bk-page-head h1 {
     font-size: 1.85rem;
-    line-height: 1.14;
+    line-height: 1.55;
     margin: 0;
-    padding: 0;
+    padding: 0.22em 0 0.14em;
+    overflow: visible;
+    overflow-wrap: anywhere;
 }
 .bk-page-head p {
     margin: 0.28rem 0 0 0;
     color: var(--bk-muted);
     font-size: 0.92rem;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
 .bk-hero {
     position: relative;
@@ -236,7 +252,9 @@ section[data-testid="stSidebar"] label[data-testid="stRadioOption"] p {
     color: #ffffff;
     font-size: 2.05rem;
     margin: 0 0 0.4rem 0;
-    line-height: 1.13;
+    line-height: 1.5;
+    padding: 0.08em 0;
+    overflow-wrap: anywhere;
 }
 .bk-hero p {
     color: #dceafa;
@@ -244,6 +262,7 @@ section[data-testid="stSidebar"] label[data-testid="stRadioOption"] p {
     max-width: 640px;
     font-size: 0.94rem;
     line-height: 1.6;
+    overflow-wrap: anywhere;
 }
 .bk-hero-date {
     align-self: flex-start;
@@ -289,6 +308,9 @@ section[data-testid="stSidebar"] label[data-testid="stRadioOption"] p {
     letter-spacing: 0.07em;
     text-transform: uppercase;
     color: var(--bk-muted);
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 .bk-metric-label::before {
     content: "";
@@ -301,17 +323,19 @@ section[data-testid="stSidebar"] label[data-testid="stRadioOption"] p {
     vertical-align: 0.22em;
 }
 .bk-metric-value {
-    line-height: 1.1;
+    line-height: 1.25;
     font-weight: 800;
     color: var(--bk-ink);
     letter-spacing: -0.035em;
     font-size: clamp(0.85rem, 9cqw, 1.55rem);
+    overflow-wrap: anywhere;
 }
 .bk-metric-sub {
     margin-top: 0.42rem;
     font-size: 0.75rem;
     color: var(--bk-muted);
-    line-height: 1.35;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
 }
 @container (max-width: 145px) {
     .bk-metric {
@@ -348,10 +372,15 @@ section[data-testid="stSidebar"] label[data-testid="stRadioOption"] p {
     margin: 0;
     font-size: 1.08rem;
     font-weight: 800;
+    line-height: 1.5;
+    padding: 0.06em 0;
+    overflow-wrap: anywhere;
 }
 .bk-section-title span {
     color: var(--bk-muted);
     font-size: 0.76rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
 }
 div[data-testid="stVerticalBlockBorderWrapper"] {
     border-radius: 16px;
@@ -376,6 +405,10 @@ button[kind="primary"] {
     border-radius: 10px;
     font-weight: 700;
     transition: transform 100ms ease, box-shadow 100ms ease;
+    height: auto;
+    min-height: 2.5rem;
+    line-height: 1.4;
+    white-space: normal;
 }
 .stButton > button:hover,
 .stDownloadButton > button:hover {
@@ -418,7 +451,9 @@ div[data-testid="stExpander"] details {
     font-size: 0.71rem;
     font-weight: 800;
     letter-spacing: 0.02em;
-    white-space: nowrap;
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 .bk-badge.green { background: #dcfce7; color: #166534; }
 .bk-badge.grey { background: #e8edf1; color: #475569; }
@@ -451,6 +486,8 @@ div[data-testid="stExpander"] details {
     letter-spacing: -0.025em;
     color: var(--bk-ink);
     margin: 0.18rem 0 0.5rem 0;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
 }
 .bk-trip-route .arrow {
     color: var(--bk-accent);
@@ -576,7 +613,7 @@ div[data-testid="stExpander"] details {
 .bk-profile-sub { color: var(--bk-muted); font-size: 0.83rem; }
 .bk-profile-stats {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 0.55rem;
     margin-top: 0.9rem;
 }
@@ -585,6 +622,8 @@ div[data-testid="stExpander"] details {
     border: 1px solid var(--bk-line);
     border-radius: 11px;
     padding: 0.5rem 0.55rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 .bk-profile-stat span {
     display: block;
@@ -599,6 +638,8 @@ div[data-testid="stExpander"] details {
     color: var(--bk-ink);
     font-size: 0.92rem;
     margin-top: 0.15rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
 }
 .bk-price-box {
     background: linear-gradient(150deg, #f0f7ff, #eaf2fb);
