@@ -946,6 +946,50 @@ def ambil_pengguna(id_user: int) -> dict[str, Any] | None:
         return dict(row) if row else None
 
 
+def ubah_username(id_user: int, username_baru: str) -> dict[str, Any]:
+    """Admin dapat mengubah username siapa pun; role lain hanya akun sendiri."""
+    aktor = _KONTEKS_AKTOR.get()
+    if aktor is None or (
+        aktor[0] != "admin" and aktor[1] != id_user
+    ):
+        raise KesalahanBisnis(
+            "Akses ditolak: hanya Admin atau pemilik akun yang dapat mengubah username ini."
+        )
+
+    with koneksi() as conn:
+        row = conn.execute(
+            "SELECT id_user, username FROM pengguna WHERE id_user = ?",
+            (id_user,),
+        ).fetchone()
+        if not row:
+            raise KesalahanBisnis("Pengguna tidak ditemukan.")
+        username_bersih = _validasi_username(conn, username_baru, id_user)
+        if username_bersih == row["username"]:
+            raise KesalahanBisnis("Username baru sama dengan username saat ini.")
+        aktor_row = conn.execute(
+            "SELECT username FROM pengguna WHERE id_user = ?",
+            (aktor[1],),
+        ).fetchone()
+        if not aktor_row:
+            raise KesalahanBisnis("Sesi pengguna tidak valid. Silakan masuk kembali.")
+        conn.execute(
+            "UPDATE pengguna SET username = ? WHERE id_user = ?",
+            (username_bersih, id_user),
+        )
+        _catat_log(
+            conn,
+            "UBAH",
+            "PENGGUNA",
+            username_bersih,
+            f"Mengubah username {row['username']} menjadi {username_bersih}.",
+            aktor=aktor_row["username"],
+        )
+        updated = conn.execute(
+            "SELECT * FROM pengguna WHERE id_user = ?", (id_user,)
+        ).fetchone()
+        return dict(updated)
+
+
 def id_pelanggan_pengguna(id_user: int) -> int | None:
     with koneksi() as conn:
         row = conn.execute(

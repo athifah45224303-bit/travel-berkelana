@@ -95,6 +95,44 @@ def _form_ganti_password(pengguna: dict) -> None:
     st.rerun()
 
 
+def _form_ubah_username(pengguna: dict, key_prefix: str) -> None:
+    with st.form(f"form_ubah_username_{key_prefix}_{pengguna['id_user']}"):
+        username = st.text_input(
+            "Username baru *",
+            value=pengguna["username"],
+            help="3-30 karakter: huruf, angka, titik, garis bawah, atau tanda hubung.",
+        )
+        simpan = st.form_submit_button("Simpan username")
+    if not simpan:
+        return
+    try:
+        db.ubah_username(pengguna["id_user"], username)
+    except db.KesalahanBisnis as exc:
+        st.error(str(exc))
+        return
+    ui.set_flash("success", "Username berhasil diperbarui.")
+    st.rerun()
+
+
+def akun_saya() -> None:
+    id_user = auth.id_pengguna_sekarang()
+    if id_user is None:
+        st.error("Sesi login tidak valid. Silakan masuk kembali.")
+        return
+    pengguna = db.ambil_pengguna(id_user)
+    if pengguna is None:
+        st.error("Akun tidak ditemukan.")
+        return
+    ui.page_header(
+        "Akun Saya",
+        "Perbarui username akun sendiri dan ganti password.",
+    )
+    st.caption(f"Role: **{auth.nama_role(pengguna['role'])}**")
+    _form_ubah_username(pengguna, "sendiri")
+    st.markdown("### Ganti password")
+    _form_ganti_password(pengguna)
+
+
 def render() -> None:
     if auth.role_sekarang() == "pemilik":
         if db.ada_admin():
@@ -227,6 +265,9 @@ def render() -> None:
                     else "belum pernah login"
                 )
             )
+
+            st.markdown("##### Ubah username")
+            _form_ubah_username(pilih, "admin")
 
             with st.expander("Hapus pengguna"):
                 if len(semua) <= 1:

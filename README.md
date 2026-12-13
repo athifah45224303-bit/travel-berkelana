@@ -23,7 +23,7 @@ disetujui Admin sebelum akun dapat login.
 | **Pemesanan Tiket** | Pelanggan memesan untuk profilnya sendiri; Admin juga dapat membuat pemesanan atas nama pelanggan. Denah kursi real-time, harga otomatis, dan nota unduhan. |
 | **Riwayat Pemesanan** | Admin melihat seluruh transaksi; Pelanggan hanya melihat transaksi miliknya. CSV, detail transaksi, nota, dan pembatalan sebelum keberangkatan untuk Pelanggan. |
 | **Log Aktivitas** | Jejak audit otomatis untuk perubahan data, transaksi, dan aktivitas login. Admin dan Owner dapat membaca serta mengunduh CSV. |
-| **Kelola Pengguna** | Admin mengelola akun dan persetujuan. Owner hanya membuat Admin pertama, satu kali. |
+| **Kelola Pengguna** | Admin mengelola akun, persetujuan, dan username pengguna. Setiap role dapat mengubah username serta password akunnya sendiri. Owner hanya membuat Admin pertama, satu kali. |
 | **Masuk & Daftar** | Setup Owner menggunakan secret konfigurasi. Pelanggan dapat mendaftar mandiri dan menunggu persetujuan Admin. |
 | **Kreator** | Identitas tim penyusun: institusi, jurusan, program studi, kelas, dan empat anggota kelompok. Bisa diunduh sebagai teks. |
 

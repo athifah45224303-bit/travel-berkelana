@@ -40,17 +40,20 @@ MENU_PER_ROLE = {
         "Log Aktivitas",
         "Kelola Pengguna",
         "Kreator",
+        "Akun Saya",
     },
     "pemilik": {
         "Dashboard",
         "Log Aktivitas",
         "Kelola Pengguna",
         "Kreator",
+        "Akun Saya",
     },
     "pelanggan": {
         "Pemesanan Tiket",
         "Riwayat Pemesanan",
         "Kreator",
+        "Akun Saya",
     },
 }
 

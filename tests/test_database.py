@@ -27,7 +27,12 @@ class BasisUji(unittest.TestCase):
             if berkas.exists():
                 berkas.unlink()
         db.init_db(seed=False)
-        self._konteks = db.konteks_otorisasi("admin", 1)
+        with db.koneksi() as conn:
+            cur = conn.execute(
+                "INSERT INTO pengguna (username, password_hash, role) "
+                "VALUES ('admin_uji', 'hash-uji', 'admin')"
+            )
+        self._konteks = db.konteks_otorisasi("admin", int(cur.lastrowid))
         self._konteks.__enter__()
         self.pelanggan = db.tambah_pelanggan("Andi Pratama", "081234567890")
         self.pelanggan2 = db.tambah_pelanggan("Siti Aminah", "081298765432")
@@ -48,6 +53,36 @@ class BasisUji(unittest.TestCase):
 
 
 class UjiPelanggan(BasisUji):
+    def test_admin_dapat_mengubah_username_pengguna_lain(self) -> None:
+        akun = db.daftar_pelanggan_mandiri(
+            "pelanggan_lama", "hash-uji", "Nama Simulasi", "081200000001"
+        )
+        hasil = db.ubah_username(akun["id_user"], "pelanggan_baru")
+        self.assertEqual(hasil["username"], "pelanggan_baru")
+
+    def test_pelanggan_hanya_dapat_mengubah_username_sendiri(self) -> None:
+        pemilik = db.daftar_pelanggan_mandiri(
+            "pelanggan_sendiri", "hash-uji", "Nama Sendiri", "081200000002"
+        )
+        target = db.daftar_pelanggan_mandiri(
+            "pelanggan_lain", "hash-uji", "Nama Lain", "081200000003"
+        )
+        with db.konteks_otorisasi("pelanggan", pemilik["id_user"]):
+            hasil = db.ubah_username(pemilik["id_user"], "nama_baru")
+            self.assertEqual(hasil["username"], "nama_baru")
+            with self.assertRaisesRegex(db.KesalahanBisnis, "Akses ditolak"):
+                db.ubah_username(target["id_user"], "diubah_pihak_lain")
+        self.assertEqual(db.ambil_pengguna(target["id_user"])["username"], "pelanggan_lain")
+
+    def test_owner_hanya_dapat_mengubah_username_sendiri(self) -> None:
+        owner = db.buat_pengguna("owner_lama", "hash-uji", "pemilik")
+        admin = db.buat_pengguna("admin_target", "hash-uji", "admin")
+        with db.konteks_otorisasi("pemilik", owner["id_user"]):
+            hasil = db.ubah_username(owner["id_user"], "owner_baru")
+            self.assertEqual(hasil["username"], "owner_baru")
+            with self.assertRaisesRegex(db.KesalahanBisnis, "Akses ditolak"):
+                db.ubah_username(admin["id_user"], "admin_baru")
+
     def test_owner_ditolak_menambah_pelanggan_di_lapisan_database(self) -> None:
         jumlah_sebelum = len(db.daftar_pelanggan())
         with db.konteks_otorisasi("pemilik", 99):

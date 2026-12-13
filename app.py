@@ -55,6 +55,7 @@ HALAMAN = {
     "Pemesanan Tiket": pemesanan.render,
     "Riwayat Pemesanan": riwayat.render,
     "Log Aktivitas": log.render,
+    "Akun Saya": pengguna.akun_saya,
     "Kelola Pengguna": pengguna.render,
     "Kreator": kreator.render,
 }
